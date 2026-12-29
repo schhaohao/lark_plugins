@@ -4,10 +4,10 @@
   <a href="./README.md">中文</a> | <strong>English</strong>
 </p>
 
-> **Bring Claude Code, OpenAI Codex CLI, Google Antigravity (`agy`), DeepSeek, Grok, Harness, and any N AI Agents into the same Feishu/Lark group chat — building a real "1 Boss + N AI Teammates" multi-project engineering room.**
+> **Bring Claude Code, OpenAI Codex CLI, Google Antigravity (`agy`), DeepSeek, Grok, Harness, and any N AI Agents into the same Feishu/Lark or Telegram group chat — building a real "1 Boss + N AI Teammates" multi-project engineering room.**
 
-![Status](https://img.shields.io/badge/status-Extensible%20N--Agent%20MVP-brightgreen)
-![Platform](https://img.shields.io/badge/platform-Feishu%20%2F%20Lark-00D6B9)
+![Status](https://img.shields.io/badge/status-Multi--Channel%20N--Agent%20Ready-brightgreen)
+![Platforms](https://img.shields.io/badge/platforms-Feishu%20%2F%20Lark%20%7C%20Telegram-0088cc)
 ![Agents](https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20AGY%20%7C%20DeepSeek%20%7C%20Grok%20%7C%20Custom%20CLI-purple)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.13-339933)
 
@@ -22,6 +22,7 @@ Better yet, **the same set of Feishu bots can join as many project groups as you
 
 > 📘 Documentation:
 > - **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)** — Step-by-step Feishu/Lark multi-bot setup, one-click permission JSON, WebSocket onboarding, and 6-step verification checklist (Chinese)
+> - **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)** — Step-by-step Telegram `@BotFather` multi-bot setup, disabling Privacy Mode, Forum Topics project isolation, and proxy guide (Chinese)
 > - **[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)** — Layered architecture, SQLite schema, `FloorController` invariants, and custom driver plugin guide (Chinese)
 > - **[DESIGN.md](./DESIGN.md)** — Market pain points, product differentiators, and full architecture RFC (Chinese)
 
@@ -43,10 +44,13 @@ Better yet, **the same set of Feishu bots can join as many project groups as you
   - Explicit `@` priority + sequential handoff + lazy card creation so `[PASS]` produces **zero** empty cards + `epoch_id` instant Boss preemption + `maxAutoTurns` circuit breaker.
 - **Two-Stage Workflow + Git Worktree Isolation**:
   - Defaults to `discuss` mode (read-only analysis & debate); once you decide, run `/mode work` and `/worktree on` so each agent edits code in its own branch `lark/<room>/<botId>` with zero file collisions.
-- **Feishu Image & File Attachment Passthrough**:
+- **Multi-Channel Support (Feishu/Lark + Telegram)**:
+  - Run **Feishu only**, **Telegram only**, or **both channels simultaneously** on the exact same local `GroupBus` and `FloorController`;
+  - Feishu uses WebSocket long connections + interactive cards; Telegram uses `grammY` long polling + 1-second throttled streaming edits + safe HTML rendering + **Forum Topics per-topic project isolation** — zero public IP or webhook required on either platform.
+- **Image & File Attachment Passthrough (Feishu + Telegram)**:
   - Drop error screenshots or files straight into the group; attachments download locally and pass through to all agents (native `-i` for Codex, vision `image_url` for `openai-compatible`, local file paths for Claude/AGY).
 - **Zero Public Server + Preflight Doctor**:
-  - Uses Feishu WebSocket long connections directly from your local machine, reuses your existing local CLI subscriptions, and includes `npm run doctor` / `npm run doctor:feishu` for instant preflight checks.
+  - Runs directly on your local machine, reuses your existing local CLI subscriptions, and includes `npm run doctor`, `npm run doctor:feishu`, and `npm run doctor:telegram` (auto-checks Telegram Privacy Mode status on your primary listener).
 
 ---
 
@@ -95,6 +99,19 @@ npm run dev             # Start the multi-bot WebSocket hub
 
 > Full permission JSON templates and troubleshooting guide: **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)**.
 
+### Option C: Connect Real Telegram Multi-Project Groups
+
+1. Message `@BotFather` with `/newbot` to create one bot per enabled agent and add their tokens to `.env`;
+2. Run `/setprivacy` → choose your `telegram.primaryListener` (default `AGY`) → select **`Disable`** so Boss can speak without `@`;
+3. Set `telegram.enabled: true` in `config.yaml` (can run alongside Feishu or standalone);
+4. Run doctor and start:
+   ```bash
+   npm run doctor:telegram   # Verify all bot tokens & primary listener privacy mode
+   npm run dev               # With proxy: NODE_USE_ENV_PROXY=1 npm run dev
+   ```
+
+> Full setup, Forum Topics multi-project workflow, and troubleshooting: **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)**.
+
 ---
 
 ## Group Chat Commands
@@ -138,9 +155,14 @@ src/
 │   ├── workspace-tools.ts        # Sandboxed read-only workspace tools (list_files / read_file / grep_search)
 │   ├── custom-cli.ts             # Generic external CLI / Harness / script adapter
 │   └── mock.ts                   # Deterministic mock adapter for demos & tests
-└── feishu/
-    ├── gateway.ts                # Multi-bot WSClient manager, whitelist, dedup, attachments, <at> mapping
-    └── card-streamer.ts          # Throttled streaming card updater with 24KB rollover & silent recall
+├── feishu/
+│   ├── gateway.ts                # Multi-bot Feishu WSClient manager, whitelist, dedup, attachments, <at>
+│   └── card-streamer.ts          # Throttled streaming card updater with 24KB rollover & silent recall
+├── telegram/
+│   ├── gateway.ts                # Multi-bot Telegram (grammY) long polling, dedup, whitelist, attachments, Topics
+│   └── streamer.ts               # 1s throttled streaming edits, safe HTML, 3900-char chunking, 429 backoff
+└── channels/
+    └── composite-transport.ts    # Multi-channel router (`tg:...` -> Telegram, default -> Feishu)
 ```
 
 ---
@@ -150,7 +172,7 @@ src/
 - [x] Competitive research, Feishu multi-bot verification, and architecture RFC ([DESIGN.md](./DESIGN.md))
 - [x] **Phase 1 (MVP)**: Multi-bot WebSocket hub + `GroupBus` + `FloorController` + streaming cards + local simulator
 - [x] **Phase 1.5 (Extensible Architecture)**: Dynamic N-Agent Driver Registry (`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` with sandboxed read tools / `custom-cli`) + multi-project `projects`/`rooms` isolation + core/bench roster
-- [x] **Phase 2 (Concurrent Engineering & Onboarding)**: Git Worktree isolation (`/worktree`) + Feishu image/file attachment passthrough + `npm run doctor` preflight CLI + setup & developer docs
+- [x] **Phase 2 (Concurrent Engineering & Multi-Channel)**: Git Worktree isolation (`/worktree`) + image/file attachment passthrough + **Full Telegram multi-bot support (`grammY` long polling + throttled streaming + Forum Topics isolation)** + `npm run doctor` (Feishu & Telegram live checks) + bilingual & setup docs
 - [ ] **Phase 3**: Persistent bidirectional streams (`stream-json` / `codex app-server`) for sub-second latency + interactive Feishu approval cards (ACP) + external NPM driver plugin discovery
 
 ## License

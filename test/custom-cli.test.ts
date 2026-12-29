@@ -20,6 +20,8 @@ function makeCustomBot(overrides?: Partial<BotConfig>): BotConfig {
     appSecret: '',
     openId: '',
     cardTemplate: 'orange',
+    telegramBotToken: '',
+    telegramUsername: '',
     timeoutMs: 10_000,
     persona: 'Harness agent',
     command: process.execPath,

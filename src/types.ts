@@ -19,10 +19,17 @@ export interface BotConfig {
   enabled: boolean;
   displayName: string;
   aliases: string[];
+
+  // Feishu / Lark bot credentials
   appId: string;
   appSecret: string;
   openId: string;
   cardTemplate: string;
+
+  // Telegram bot credentials
+  telegramBotToken: string;
+  telegramUsername: string;
+
   timeoutMs: number;
   persona: string;
 
@@ -68,10 +75,21 @@ export interface HubConfig {
     bossOpenIds: string[];
   };
   feishu: {
+    enabled: boolean;
     domain: 'feishu' | 'lark';
     primaryListener: BotId;
     streamThrottleMs: number;
     maxCardBytes: number;
+  };
+  telegram: {
+    enabled: boolean;
+    primaryListener: BotId;
+    bossUserIds: number[];
+    allowedChatIds: string[];
+    streamThrottleMs: number;
+    maxMessageChars: number;
+    isolateForumTopics: boolean;
+    proxyUrl?: string;
   };
   bots: Record<BotId, BotConfig>;
 }

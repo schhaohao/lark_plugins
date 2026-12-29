@@ -4,10 +4,10 @@
   <strong>中文</strong> | <a href="./README.en.md">English</a>
 </p>
 
-> **把 Claude Code、OpenAI Codex CLI、Google Antigravity (`agy`)、DeepSeek、Grok、Harness 等任意 N 个 AI Agent 拉进飞书群，打造「1 位老板 + N 位 AI 下属」的多项目研发协作群。**
+> **把 Claude Code、OpenAI Codex CLI、Google Antigravity (`agy`)、DeepSeek、Grok、Harness 等任意 N 个 AI Agent 拉进飞书 / Telegram 群聊，打造「1 位老板 + N 位 AI 下属」的多项目研发协作群。**
 
-![Status](https://img.shields.io/badge/status-Extensible%20N--Agent%20MVP-brightgreen)
-![Platform](https://img.shields.io/badge/platform-Feishu%20%2F%20Lark-00D6B9)
+![Status](https://img.shields.io/badge/status-Multi--Channel%20N--Agent%20Ready-brightgreen)
+![Platforms](https://img.shields.io/badge/platforms-Feishu%20%2F%20Lark%20%7C%20Telegram-0088cc)
 ![Agents](https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20AGY%20%7C%20DeepSeek%20%7C%20Grok%20%7C%20Custom%20CLI-purple)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.13-339933)
 
@@ -22,6 +22,7 @@
 
 > 📘 文档导航：
 > - **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)** — 飞书多机器人创建、权限 JSON 一键导入、WebSocket 联调与首次实测 6 步验收清单
+> - **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)** — Telegram `@BotFather` 多机器人创建、关闭 Privacy Mode、Forum Topics 话题项目隔离与代理实测指南
 > - **[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)** — 系统分层架构、SQLite 数据模型、状态机不变量与自定义驱动插件开发指南
 > - **[DESIGN.md](./DESIGN.md)** — 竞品痛点分析、产品亮点与完整技术方案 RFC
 
@@ -42,8 +43,11 @@
   - 单进程 SQLite 总线绕过飞书“Bot 互不可见”的限制，按独立游标仅增量投喂新消息，省 Token；
   - 显式 `@` 优先 + 顺位接力 + `[PASS]` 零发卡静默 + `epoch_id` 老板随时插话抢占打断 + 自主讨论轮数熔断刹车。
 - **两阶段工作流 + Git Worktree 并发隔离**：默认 `discuss` 模式只读本地仓库；老板拍板后发 `/mode work` 与 `/worktree on`，每位下属自动在独立分支 `lark/<群>/<botId>` 写代码，互不覆盖。
-- **飞书图片/文件附件透传**：直接往群里发报错截图或文件，自动落盘并透传给所有下属（Codex 原生 `-i`、OpenAI-compatible 视觉编码、Claude/AGY 路径读取）。
-- **零公网服务器 + 一键体检**：采用飞书 WebSocket 长连接跑在本机，提供 `npm run doctor` / `npm run doctor:feishu` 上线前一键诊断。
+- **双平台统一支持（飞书 / Lark + Telegram）**：
+  - 同一套本地 Hub 与 `GroupBus` 核心可**仅开飞书**、**仅开 Telegram** 或**双平台同时在线**；
+  - 飞书走 WebSocket 长连接 + 流式交互卡片，Telegram 走 `grammY` 长轮询 + 1 秒防频控流式编辑 + 安全 HTML 渲染 + **Forum Topics 话题级项目隔离**，两边均无需公网 IP 或 Webhook。
+- **飞书 / Telegram 图片与文件附件透传**：直接往群里发报错截图或文件，自动落盘并透传给所有下属（Codex 原生 `-i`、OpenAI-compatible 视觉 `image_url`、Claude/AGY 路径读取）。
+- **零公网服务器 + 一键体检**：提供 `npm run doctor` / `npm run doctor:feishu` / `npm run doctor:telegram` 上线前一键诊断（自动检查 Telegram 主监听器是否已关闭隐私模式）。
 
 ---
 
@@ -92,6 +96,19 @@ npm run dev             # 启动长连接服务
 
 > 详细权限 JSON 与排错步骤见 **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)**。
 
+### 方式 C：接入真实 Telegram 多项目群（30 秒建一个 Bot）
+
+1. 在 `@BotFather` 用 `/newbot` 为每个下属创建一个 Bot，拿到各自 Token 填入 `.env`；
+2. 对主监听器（默认 `AGY`）发送 `/setprivacy` → 选 **`Disable`**（允许免 `@` 读取老板群消息）；
+3. 在 `config.yaml` 中开启 `telegram.enabled: true`（可与飞书同时启用，也可关闭飞书单跑 Telegram）；
+4. 体检并启动：
+   ```bash
+   npm run doctor:telegram   # 校验所有 TG Token 及主监听器隐私模式状态
+   npm run dev               # 若需走代理：NODE_USE_ENV_PROXY=1 npm run dev
+   ```
+
+> 详细配置、Forum Topics 一群多项目玩法与排错见 **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)**。
+
 ---
 
 ## 群聊快捷指令
@@ -132,9 +149,14 @@ src/
 │   ├── workspace-tools.ts        # 限定在当前群 cwd 内的沙箱只读工具（list_files/read_file/grep_search）
 │   ├── custom-cli.ts             # custom-cli 驱动（Harness / Gemini CLI / Aider / 自定义脚本）
 │   └── mock.ts                   # 本地演示与测试用 Mock 驱动
-└── feishu/
-    ├── gateway.ts                # 动态 N 个 WSClient 长连接托管、白名单校验、<at> 双向转换
-    └── card-streamer.ts          # 节流流式交互卡片更新与超长自动分段接力
+├── feishu/
+│   ├── gateway.ts                # 飞书多 WSClient 长连接托管、白名单、附件、<at> 双向转换
+│   └── card-streamer.ts          # 飞书节流流式交互卡片更新与 24KB 自动分段接力
+├── telegram/
+│   ├── gateway.ts                # Telegram 多 Bot (grammY) 长轮询、去重、白名单、附件、Forum Topics
+│   └── streamer.ts               # Telegram 1s 节流流式编辑、安全 HTML 渲染、3900 字拆条与 429 退避
+└── channels/
+    └── composite-transport.ts    # 多渠道（Feishu + Telegram）按 chatId 前缀统一路由层
 ```
 
 ---
@@ -144,7 +166,7 @@ src/
 - [x] 竞品调研、飞书多机器人机制验证与架构设计（见 [DESIGN.md](./DESIGN.md)）
 - [x] **Phase 1 (MVP)**：多机器人 WebSocket 长连接托管 + `GroupBus` + `FloorController` + 节流流式卡片 + 本地模拟器
 - [x] **Phase 1.5（可扩展升级）**：动态 N-Agent 驱动注册表（`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` 含沙箱只读工具 / `custom-cli`）+ 多项目群 `projects`/`rooms` 彻底隔离 + 主力/替补席机制
-- [x] **Phase 2（并发工程化与联调体验）**：Git Worktree 并发写代码隔离（`/worktree`）+ 飞书图片/文件附件下载透传 + `npm run doctor` 上线前体检 + 完整实测与开发文档
+- [x] **Phase 2（并发工程化与多平台支持）**：Git Worktree 并发写代码隔离（`/worktree`）+ 图片/文件附件透传 + **Telegram 多机器人完整支持（`grammY` 长轮询 + 流式编辑 + Forum Topics 话题项目隔离）** + `npm run doctor`（含飞书/TG 在线体检）+ 全套中英文与实测文档
 - [ ] **Phase 3**：常驻双向流免冷启动（`stream-json` / `codex app-server`）+ 手机端飞书卡片按钮审批危险命令（ACP / 交互回调）+ 外部 NPM 驱动插件自动发现
 
 ## License

@@ -1,29 +1,29 @@
-# Lark Multi-Agent Group Hub — Extensible N-Agent & Multi-Project Configuration
+# Multi-Agent Group Hub — Extensible N-Agent, Multi-Project & Multi-Channel (Feishu + Telegram)
 # Copy this file to config.yaml and fill in credentials via .env
 
 workspace:
-  # Fallback directory for any new Feishu group before you run `/cwd <project>`
+  # Fallback directory for any new group before you run `/cwd <project>`
   defaultCwd: "."
   # Default mode: "discuss" (read-only analysis & discussion) | "work" (can edit files)
   defaultMode: "discuss"
 
-# Project directory aliases so you can run `/cwd lark` or `/cwd payment` on mobile Feishu
+# Project directory aliases so you can run `/cwd payment` on mobile Feishu / Telegram
 projects:
   current: "."
   # payment: "~/workspace/payment-service"
   # quant: "~/workspace/quant-bot"
 
-# Optional per-group static presets (keyed by Feishu chat_id; check chat_id via `/status`)
-# The same set of bots can be added to 10+ project groups, each bound to its own repo!
+# Optional per-group static presets (check chat_id via `/status` inside any group)
+# Feishu rooms use `oc_xxx`; Telegram rooms use `tg:-100xxx` (or `tg:-100xxx:<topicId>` for Forum Topics)
 rooms: {}
   # oc_xxxx_project_a:
-  #   name: "支付系统研发群"
+  #   name: "支付系统研发群（飞书）"
   #   cwd: "payment"
   #   mode: "discuss"
   #   maxAutoTurns: 5
   #   defaultSpeakers: ["claude", "codex", "agy"]
-  # oc_yyyy_project_b:
-  #   name: "量化策略群"
+  # "tg:-1001234567890":
+  #   name: "量化策略群（Telegram）"
   #   cwd: "quant"
   #   mode: "work"
   #   defaultSpeakers: ["claude", "deepseek", "grok"]
@@ -41,13 +41,15 @@ room:
     - codex
     - agy
   bossName: "老板"
-  # Optional allowlist of Feishu chat_ids (empty = allow any group the bots are invited to)
+  # Optional Feishu chat_id allowlist (empty = allow any group the bots are invited to)
   allowedChatIds: []
-  # Authorized Boss open_ids (supports ${ENV_VAR})
+  # Authorized Feishu Boss open_ids (supports ${ENV_VAR})
   bossOpenIds:
     - "${BOSS_OPEN_IDS}"
 
+# Channel 1: Feishu / Lark (WebSocket long connection, no public IP required)
 feishu:
+  enabled: true
   # "feishu" (China) or "lark" (International)
   domain: "feishu"
   # Which bot has `im:message.group_msg` permission to hear Boss messages without @
@@ -55,12 +57,32 @@ feishu:
   streamThrottleMs: 350
   maxCardBytes: 24000
 
+# Channel 2: Telegram (grammY long polling, no public IP required)
+# You can enable Feishu only, Telegram only, or BOTH simultaneously!
+telegram:
+  enabled: false
+  # Which bot has Group Privacy Mode DISABLED in @BotFather (/setprivacy -> Disable)
+  primaryListener: "agy"
+  # Authorized Boss Telegram numeric user IDs
+  bossUserIds:
+    - "${TELEGRAM_BOSS_USER_IDS}"
+  # Optional allowlist of Telegram chat IDs (empty = allow any group the bots are invited to)
+  allowedChatIds: []
+  # Telegram group edit rate limit is ~1 edit/sec per chat; 1000ms is safe and smooth
+  streamThrottleMs: 1000
+  # Telegram single message limit is 4096 chars; 3900 leaves safe room for HTML tags
+  maxMessageChars: 3900
+  # In Telegram Forum Topic groups, isolate each topic into its own project room (`tg:<chatId>:<threadId>`)
+  isolateForumTopics: true
+  # Optional proxy URL (also inherits HTTPS_PROXY when running with NODE_USE_ENV_PROXY=1)
+  proxyUrl: "${TELEGRAM_PROXY_URL}"
+
 # Define ANY number of AI teammates here!
 # Built-in drivers:
 #   - claude-cli        : Local Claude Code CLI
 #   - codex-cli         : Local OpenAI Codex CLI
 #   - agy-cli           : Local Google Antigravity CLI
-#   - openai-compatible : DeepSeek, Grok (xAI), Qwen, Kimi, OpenRouter, Ollama, vLLM (with optional sandboxed read-only workspace tools!)
+#   - openai-compatible : DeepSeek, Grok (xAI), Qwen, Kimi, OpenRouter, Ollama, vLLM (with sandboxed read-only tools)
 #   - custom-cli        : Any external CLI / Harness / script
 agents:
   claude:
@@ -72,6 +94,7 @@ agents:
     appSecret: "${FEISHU_CLAUDE_APP_SECRET}"
     openId: "${FEISHU_CLAUDE_OPEN_ID}"
     cardTemplate: "purple"
+    telegramBotToken: "${TELEGRAM_CLAUDE_BOT_TOKEN}"
     command: "claude"
     extraArgs: []
     timeoutMs: 300000
@@ -89,6 +112,7 @@ agents:
     appSecret: "${FEISHU_CODEX_APP_SECRET}"
     openId: "${FEISHU_CODEX_OPEN_ID}"
     cardTemplate: "blue"
+    telegramBotToken: "${TELEGRAM_CODEX_BOT_TOKEN}"
     command: "codex"
     extraArgs: []
     timeoutMs: 300000
@@ -106,6 +130,7 @@ agents:
     appSecret: "${FEISHU_AGY_APP_SECRET}"
     openId: "${FEISHU_AGY_OPEN_ID}"
     cardTemplate: "turquoise"
+    telegramBotToken: "${TELEGRAM_AGY_BOT_TOKEN}"
     command: "agy"
     extraArgs: []
     timeoutMs: 300000
@@ -114,7 +139,7 @@ agents:
       专长：查证代码库事实与外部方案、整合多方分歧、推动讨论收敛并给老板清晰的可执行选项。
       发言风格：条理清晰、善于总结分歧与拍板建议，不重复前面同事已经说过的内容。
 
-  # --- Example 4: DeepSeek (set enabled: true & add DEEPSEEK_API_KEY + Feishu App to activate) ---
+  # --- Example 4: DeepSeek ---
   deepseek:
     driver: "openai-compatible"
     enabled: false
@@ -129,12 +154,13 @@ agents:
     appSecret: "${FEISHU_DEEPSEEK_APP_SECRET}"
     openId: "${FEISHU_DEEPSEEK_OPEN_ID}"
     cardTemplate: "indigo"
+    telegramBotToken: "${TELEGRAM_DEEPSEEK_BOT_TOKEN}"
     timeoutMs: 180000
     persona: |
       你是团队里的【深度推理与算法架构顾问 DeepSeek】。
       专长：复杂逻辑推演、系统瓶颈分析、成本与数据结构优化。
 
-  # --- Example 5: Grok via xAI API (set enabled: true & add XAI_API_KEY + Feishu App to activate) ---
+  # --- Example 5: Grok via xAI API ---
   grok:
     driver: "openai-compatible"
     enabled: false
@@ -149,6 +175,7 @@ agents:
     appSecret: "${FEISHU_GROK_APP_SECRET}"
     openId: "${FEISHU_GROK_OPEN_ID}"
     cardTemplate: "red"
+    telegramBotToken: "${TELEGRAM_GROK_BOT_TOKEN}"
     timeoutMs: 180000
     persona: |
       你是团队里的【红队挑战者 / 犀利评审员 Grok】。
@@ -167,6 +194,7 @@ agents:
     appSecret: "${FEISHU_HARNESS_APP_SECRET}"
     openId: "${FEISHU_HARNESS_OPEN_ID}"
     cardTemplate: "orange"
+    telegramBotToken: "${TELEGRAM_HARNESS_BOT_TOKEN}"
     timeoutMs: 300000
     persona: |
       你是团队里的【自动化验证与工程流水线专家 Harness】。

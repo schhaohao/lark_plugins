@@ -37,6 +37,8 @@ function makeOpenAIBotConfig(overrides?: Partial<BotConfig>): BotConfig {
     appSecret: '',
     openId: '',
     cardTemplate: 'indigo',
+    telegramBotToken: '',
+    telegramUsername: '',
     timeoutMs: 30_000,
     persona: 'DeepSeek advisor',
     extraArgs: [],

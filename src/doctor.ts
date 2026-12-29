@@ -4,7 +4,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import * as lark from '@larksuiteoapi/node-sdk';
-import { loadConfig } from './config.js';
+import { Bot } from 'grammy';
+import {
+  isPlaceholderFeishuCred,
+  isPlaceholderTelegramToken,
+  loadConfig,
+} from './config.js';
 import { isGitRepository } from './worktree.js';
 
 const execFileAsync = promisify(execFile);
@@ -20,6 +25,7 @@ export interface DoctorCheckResult {
 export interface DoctorOptions {
   configPath?: string;
   checkFeishu?: boolean;
+  checkTelegram?: boolean;
 }
 
 function checkNodeVersion(): DoctorCheckResult {
@@ -62,7 +68,8 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
     results.push({
       name: 'Config File',
       severity: 'warn',
-      detail: 'config.yaml not found — falling back to config.example.yaml (run `cp config.example.yaml config.yaml` before Feishu run)',
+      detail:
+        'config.yaml not found — falling back to config.example.yaml (run `cp config.example.yaml config.yaml` before IM run)',
     });
   } else {
     results.push({
@@ -75,10 +82,14 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
   let config: ReturnType<typeof loadConfig>;
   try {
     config = loadConfig({ configPath: opts.configPath, localMode: true });
+    const activeChannels = [
+      config.feishu.enabled ? 'feishu' : null,
+      config.telegram.enabled ? 'telegram' : null,
+    ].filter(Boolean);
     results.push({
       name: 'Config Schema',
       severity: 'ok',
-      detail: `Loaded ${Object.keys(config.bots).length} agent definitions`,
+      detail: `Loaded ${Object.keys(config.bots).length} agent definitions · enabled channels: ${activeChannels.join(', ') || 'none'}`,
     });
   } catch (err) {
     results.push({
@@ -90,7 +101,8 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
   }
 
   // Workspace & project paths
-  const cwdExists = fs.existsSync(config.workspace.defaultCwd) && fs.statSync(config.workspace.defaultCwd).isDirectory();
+  const cwdExists =
+    fs.existsSync(config.workspace.defaultCwd) && fs.statSync(config.workspace.defaultCwd).isDirectory();
   const cwdIsGit = cwdExists ? await isGitRepository(config.workspace.defaultCwd) : false;
   results.push({
     name: 'Default Workspace',
@@ -109,18 +121,31 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
     });
   }
 
-  // Boss open_id check
-  const bossIds = config.room.bossOpenIds.filter((id) => id && !id.startsWith('ou_xxxx'));
-  results.push({
-    name: 'Boss Whitelist (BOSS_OPEN_IDS)',
-    severity: bossIds.length > 0 ? 'ok' : 'warn',
-    detail:
-      bossIds.length > 0
-        ? `${bossIds.length} authorized open_id(s)`
-        : 'Not set yet (required before connecting to Feishu)',
-  });
+  // Channel whitelists
+  if (config.feishu.enabled) {
+    const bossIds = config.room.bossOpenIds.filter((id) => id && !id.startsWith('ou_xxxx'));
+    results.push({
+      name: 'Feishu Boss Whitelist (BOSS_OPEN_IDS)',
+      severity: bossIds.length > 0 ? 'ok' : 'warn',
+      detail:
+        bossIds.length > 0
+          ? `${bossIds.length} authorized open_id(s)`
+          : 'Not set yet (required before connecting to Feishu)',
+    });
+  }
 
-  // Agent driver & credentials check
+  if (config.telegram.enabled || opts.checkTelegram) {
+    results.push({
+      name: 'Telegram Boss Whitelist (TELEGRAM_BOSS_USER_IDS)',
+      severity: config.telegram.bossUserIds.length > 0 ? 'ok' : 'warn',
+      detail:
+        config.telegram.bossUserIds.length > 0
+          ? `${config.telegram.bossUserIds.length} authorized user_id(s)`
+          : 'Not set yet (required before connecting to Telegram)',
+    });
+  }
+
+  // Agent driver & channel credentials check
   const domain = config.feishu.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
   const enabledBots = Object.values(config.bots).filter((b) => b.enabled);
 
@@ -151,56 +176,86 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
     }
 
     // 2. Feishu credentials check
-    const hasCreds = Boolean(
-      bot.appId &&
-        bot.appSecret &&
-        !bot.appId.startsWith('cli_xxxx') &&
-        !bot.appId.startsWith('cli_yyyy') &&
-        !bot.appId.startsWith('cli_zzzz'),
-    );
-
-    if (!hasCreds) {
-      results.push({
-        name: `Agent "${bot.id}" Feishu App`,
-        severity: 'warn',
-        detail: 'Placeholder or empty appId/appSecret (configure .env before `npm run dev`)',
-      });
-      continue;
-    }
-
-    if (opts.checkFeishu) {
-      try {
-        const client = new lark.Client({
-          appId: bot.appId,
-          appSecret: bot.appSecret,
-          domain,
-          loggerLevel: lark.LoggerLevel.error,
-        });
-        const resp = (await client.request({
-          method: 'GET',
-          url: '/open-apis/bot/v3/info',
-        })) as { bot?: { open_id?: string; app_name?: string } };
-        const openId = resp?.bot?.open_id;
+    if (config.feishu.enabled || opts.checkFeishu) {
+      const hasFeishuCreds = !isPlaceholderFeishuCred(bot.appId) && Boolean(bot.appSecret);
+      if (!hasFeishuCreds) {
         results.push({
-          name: `Agent "${bot.id}" Feishu Live Auth`,
-          severity: openId ? 'ok' : 'warn',
-          detail: openId
-            ? `Connected! app_name="${resp?.bot?.app_name || bot.displayName}" open_id=${openId}`
-            : 'Token succeeded but bot/v3/info returned no open_id (ensure Bot capability is enabled)',
+          name: `Agent "${bot.id}" Feishu App`,
+          severity: 'warn',
+          detail: 'Placeholder or empty appId/appSecret (configure .env before Feishu `npm run dev`)',
         });
-      } catch (err) {
+      } else if (opts.checkFeishu) {
+        try {
+          const client = new lark.Client({
+            appId: bot.appId,
+            appSecret: bot.appSecret,
+            domain,
+            loggerLevel: lark.LoggerLevel.error,
+          });
+          const resp = (await client.request({
+            method: 'GET',
+            url: '/open-apis/bot/v3/info',
+          })) as { bot?: { open_id?: string; app_name?: string } };
+          const openId = resp?.bot?.open_id;
+          results.push({
+            name: `Agent "${bot.id}" Feishu Live Auth`,
+            severity: openId ? 'ok' : 'warn',
+            detail: openId
+              ? `Connected! app_name="${resp?.bot?.app_name || bot.displayName}" open_id=${openId}`
+              : 'Token succeeded but bot/v3/info returned no open_id (ensure Bot capability is enabled)',
+          });
+        } catch (err) {
+          results.push({
+            name: `Agent "${bot.id}" Feishu Live Auth`,
+            severity: 'fail',
+            detail: `Feishu API error: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      } else {
         results.push({
-          name: `Agent "${bot.id}" Feishu Live Auth`,
-          severity: 'fail',
-          detail: `Feishu API error: ${err instanceof Error ? err.message : String(err)}`,
+          name: `Agent "${bot.id}" Feishu App`,
+          severity: 'ok',
+          detail: `appId=${bot.appId.slice(0, 10)}… (pass --check-feishu to live-test credentials)`,
         });
       }
-    } else {
-      results.push({
-        name: `Agent "${bot.id}" Feishu App`,
-        severity: 'ok',
-        detail: `appId=${bot.appId.slice(0, 10)}… (pass --check-feishu to live-test credentials)`,
-      });
+    }
+
+    // 3. Telegram credentials check
+    if (config.telegram.enabled || opts.checkTelegram) {
+      const hasTgToken = !isPlaceholderTelegramToken(bot.telegramBotToken);
+      if (!hasTgToken) {
+        results.push({
+          name: `Agent "${bot.id}" Telegram Bot`,
+          severity: 'warn',
+          detail: 'Missing or invalid telegramBotToken (create via @BotFather and put in .env)',
+        });
+      } else if (opts.checkTelegram) {
+        try {
+          const tgBot = new Bot(bot.telegramBotToken);
+          const me = await tgBot.api.getMe();
+          const isPrimary = bot.id === config.telegram.primaryListener;
+          const privacyOk = !isPrimary || Boolean(me.can_read_all_group_messages);
+          results.push({
+            name: `Agent "${bot.id}" Telegram Live Auth`,
+            severity: privacyOk ? 'ok' : 'warn',
+            detail: privacyOk
+              ? `Connected! @${me.username} (id=${me.id}, privacy=${me.can_read_all_group_messages ? 'Disabled/AllGroupMsgs' : 'Enabled'})`
+              : `Connected @${me.username}, BUT Group Privacy Mode is still ON for primaryListener! Disable it via @BotFather /setprivacy so Boss can speak without @.`,
+          });
+        } catch (err) {
+          results.push({
+            name: `Agent "${bot.id}" Telegram Live Auth`,
+            severity: 'fail',
+            detail: `Telegram API error: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      } else {
+        results.push({
+          name: `Agent "${bot.id}" Telegram Bot`,
+          severity: 'ok',
+          detail: `token configured (pass --check-telegram to live-test getMe & privacy mode)`,
+        });
+      }
     }
   }
 
@@ -211,14 +266,16 @@ async function main() {
   const argv = process.argv.slice(2);
   let configPath: string | undefined;
   let checkFeishu = false;
+  let checkTelegram = false;
 
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--check-feishu') checkFeishu = true;
+    else if (argv[i] === '--check-telegram') checkTelegram = true;
     else if (argv[i] === '--config' && argv[i + 1]) configPath = argv[++i];
   }
 
-  console.log('\nLark Multi-Agent Group Hub — Preflight Doctor\n');
-  const results = await runDoctor({ configPath, checkFeishu });
+  console.log('\nMulti-Agent Group Hub — Preflight Doctor\n');
+  const results = await runDoctor({ configPath, checkFeishu, checkTelegram });
 
   const icons: Record<CheckSeverity, string> = {
     ok: '✅',

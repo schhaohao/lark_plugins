@@ -11,10 +11,17 @@ const botConfigSchema = z.object({
   enabled: z.boolean().default(true),
   displayName: z.string().min(1),
   aliases: z.array(z.string()).default([]),
+
+  // Feishu bot fields
   appId: z.string().default(''),
   appSecret: z.string().default(''),
   openId: z.string().default(''),
   cardTemplate: z.string().default('blue'),
+
+  // Telegram bot fields
+  telegramBotToken: z.string().default(''),
+  telegramUsername: z.string().default(''),
+
   timeoutMs: z.number().int().positive().default(300_000),
   persona: z.string().default(''),
 
@@ -69,10 +76,23 @@ const rawConfigSchema = z.object({
     .default({}),
   feishu: z
     .object({
+      enabled: z.boolean().default(true),
       domain: z.enum(['feishu', 'lark']).default('feishu'),
       primaryListener: z.string().optional(),
       streamThrottleMs: z.number().int().min(100).max(5000).default(350),
       maxCardBytes: z.number().int().min(4000).max(29000).default(24000),
+    })
+    .default({}),
+  telegram: z
+    .object({
+      enabled: z.boolean().default(false),
+      primaryListener: z.string().optional(),
+      bossUserIds: z.array(z.union([z.number(), z.string()])).default([]),
+      allowedChatIds: z.array(z.union([z.number(), z.string()])).default([]),
+      streamThrottleMs: z.number().int().min(400).max(5000).default(1000),
+      maxMessageChars: z.number().int().min(1000).max(4050).default(3900),
+      isolateForumTopics: z.boolean().default(true),
+      proxyUrl: z.string().optional(),
     })
     .default({}),
   // Preferred key: `agents`; backwards-compatible fallback: `bots`
@@ -103,11 +123,17 @@ function expandDeep(input: unknown): unknown {
   return input;
 }
 
-function splitCsvIds(items: string[]): string[] {
+function splitCsvIds(items: Array<string | number>): string[] {
   return items
-    .flatMap((item) => item.split(','))
+    .flatMap((item) => String(item).split(','))
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function parseNumericIds(items: Array<string | number>): number[] {
+  return splitCsvIds(items)
+    .map((s) => Number(s))
+    .filter((n) => Number.isSafeInteger(n) && n !== 0);
 }
 
 export function resolvePathWithHome(inputPath: string, baseDir = process.cwd()): string {
@@ -146,6 +172,19 @@ function defaultCommandForDriver(driver: DriverType): string | undefined {
   if (driver === 'codex-cli') return 'codex';
   if (driver === 'agy-cli') return 'agy';
   return undefined;
+}
+
+export function isPlaceholderFeishuCred(appId: string): boolean {
+  return (
+    !appId ||
+    appId.startsWith('cli_xxxx') ||
+    appId.startsWith('cli_yyyy') ||
+    appId.startsWith('cli_zzzz')
+  );
+}
+
+export function isPlaceholderTelegramToken(token: string): boolean {
+  return !token || token.includes('YOUR_') || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(token);
 }
 
 export function loadConfig(opts?: { configPath?: string; localMode?: boolean }): HubConfig {
@@ -189,6 +228,8 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
       appSecret: rawBot.appSecret,
       openId: rawBot.openId,
       cardTemplate: rawBot.cardTemplate,
+      telegramBotToken: rawBot.telegramBotToken,
+      telegramUsername: rawBot.telegramUsername.replace(/^@/, ''),
       timeoutMs: rawBot.timeoutMs,
       persona: rawBot.persona,
       command,
@@ -213,7 +254,6 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
     throw new Error('At least one agent must be enabled in config.yaml.');
   }
 
-  // Validate driver-specific required fields for enabled bots
   for (const id of enabledIds) {
     const bot = bots[id];
     if (bot.driver === 'custom-cli' && !bot.command) {
@@ -250,13 +290,26 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
       ? configuredSpeakers.filter((id) => bots[id]?.enabled)
       : enabledIds;
 
-  const primaryListener =
+  const feishuPrimary =
     parsed.feishu.primaryListener && bots[parsed.feishu.primaryListener]?.enabled
       ? parsed.feishu.primaryListener
       : enabledIds[0];
 
+  const telegramPrimary =
+    parsed.telegram.primaryListener && bots[parsed.telegram.primaryListener]?.enabled
+      ? parsed.telegram.primaryListener
+      : enabledIds[0];
+
   const bossOpenIds = splitCsvIds(parsed.room.bossOpenIds);
   const allowedChatIds = splitCsvIds(parsed.room.allowedChatIds);
+  const telegramBossUserIds = parseNumericIds(parsed.telegram.bossUserIds);
+  const telegramAllowedChatIds = splitCsvIds(parsed.telegram.allowedChatIds);
+  const proxyUrl =
+    (parsed.telegram.proxyUrl || '').trim() ||
+    process.env.TELEGRAM_PROXY_URL ||
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    undefined;
 
   const config: HubConfig = {
     workspace: {
@@ -276,27 +329,62 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
       bossOpenIds,
     },
     feishu: {
+      enabled: parsed.feishu.enabled,
       domain: parsed.feishu.domain,
-      primaryListener,
+      primaryListener: feishuPrimary,
       streamThrottleMs: parsed.feishu.streamThrottleMs,
       maxCardBytes: parsed.feishu.maxCardBytes,
+    },
+    telegram: {
+      enabled: parsed.telegram.enabled,
+      primaryListener: telegramPrimary,
+      bossUserIds: telegramBossUserIds,
+      allowedChatIds: telegramAllowedChatIds,
+      streamThrottleMs: parsed.telegram.streamThrottleMs,
+      maxMessageChars: parsed.telegram.maxMessageChars,
+      isolateForumTopics: parsed.telegram.isolateForumTopics,
+      proxyUrl,
     },
     bots,
   };
 
   if (!opts?.localMode) {
-    for (const id of enabledIds) {
-      const bot = config.bots[id];
-      if (!bot.appId || !bot.appSecret || bot.appId.startsWith('cli_xxxx')) {
+    if (!config.feishu.enabled && !config.telegram.enabled) {
+      throw new Error(
+        'Neither Feishu nor Telegram channel is enabled. Enable `feishu.enabled` and/or `telegram.enabled` in config.yaml, or run with --local.',
+      );
+    }
+
+    if (config.feishu.enabled) {
+      for (const id of enabledIds) {
+        const bot = config.bots[id];
+        if (isPlaceholderFeishuCred(bot.appId) || !bot.appSecret) {
+          throw new Error(
+            `Agent "${bot.id}" is enabled while Feishu channel is active, but missing valid Feishu appId/appSecret. Configure .env or set feishu.enabled: false.`,
+          );
+        }
+      }
+      if (config.room.bossOpenIds.length === 0) {
         throw new Error(
-          `Agent "${bot.id}" is enabled but missing valid Feishu appId/appSecret. Configure .env or config.yaml, or run with --local.`,
+          'room.bossOpenIds (or BOSS_OPEN_IDS) must be configured for security when Feishu channel is enabled.',
         );
       }
     }
-    if (config.room.bossOpenIds.length === 0) {
-      throw new Error(
-        'room.bossOpenIds (or BOSS_OPEN_IDS) must be configured for security before connecting to Feishu.',
-      );
+
+    if (config.telegram.enabled) {
+      for (const id of enabledIds) {
+        const bot = config.bots[id];
+        if (isPlaceholderTelegramToken(bot.telegramBotToken)) {
+          throw new Error(
+            `Agent "${bot.id}" is enabled while Telegram channel is active, but missing valid telegramBotToken. Configure .env or set telegram.enabled: false.`,
+          );
+        }
+      }
+      if (config.telegram.bossUserIds.length === 0) {
+        throw new Error(
+          'telegram.bossUserIds (or TELEGRAM_BOSS_USER_IDS) must be configured for security when Telegram channel is enabled.',
+        );
+      }
     }
   }
 

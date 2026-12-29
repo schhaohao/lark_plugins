@@ -1,11 +1,13 @@
 import readline from 'node:readline';
 import { createAdapters, listRegisteredDrivers } from './adapters/index.js';
+import { CompositeTransport, type ChannelRoute } from './channels/composite-transport.js';
 import { loadConfig } from './config.js';
 import { FeishuGateway } from './feishu/gateway.js';
 import { FloorController } from './floor-controller.js';
 import { LocalTerminalTransport } from './local-transport.js';
 import { createLogger } from './logger.js';
 import { HubStore } from './store.js';
+import { TelegramGateway } from './telegram/gateway.js';
 
 const log = createLogger('hub');
 
@@ -99,14 +101,38 @@ async function main(): Promise<void> {
     return;
   }
 
-  const gateway = new FeishuGateway(config, store);
-  const controller = new FloorController(config, store, adapters, gateway);
-  gateway.setBossMessageHandler((input) => controller.handleBossMessage(input));
+  const routes: ChannelRoute[] = [];
+  let feishuGateway: FeishuGateway | null = null;
+  let telegramGateway: TelegramGateway | null = null;
+
+  if (config.telegram.enabled) {
+    telegramGateway = new TelegramGateway(config, store);
+    routes.push({
+      name: 'telegram',
+      matches: (chatId) => chatId.startsWith('tg:'),
+      transport: telegramGateway,
+    });
+  }
+
+  if (config.feishu.enabled) {
+    feishuGateway = new FeishuGateway(config, store);
+    routes.push({
+      name: 'feishu',
+      matches: (chatId) => !chatId.startsWith('tg:'),
+      transport: feishuGateway,
+    });
+  }
+
+  const transport = new CompositeTransport(routes);
+  const controller = new FloorController(config, store, adapters, transport);
+
+  feishuGateway?.setBossMessageHandler((input) => controller.handleBossMessage(input));
+  telegramGateway?.setBossMessageHandler((input) => controller.handleBossMessage(input));
 
   const shutdown = async (signal: string) => {
     log.info(`Received ${signal}, shutting down...`);
     controller.stopAll();
-    await gateway.stop();
+    await Promise.all([feishuGateway?.stop(), telegramGateway?.stop()]);
     store.close();
     process.exit(0);
   };
@@ -114,8 +140,15 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
-  await gateway.start();
-  log.info('Lark Multi-Agent Group Hub is online', {
+  await Promise.all([feishuGateway?.start(), telegramGateway?.start()]);
+
+  const activeChannels = [
+    config.feishu.enabled ? 'feishu' : null,
+    config.telegram.enabled ? 'telegram' : null,
+  ].filter(Boolean);
+
+  log.info('Multi-Agent Group Hub is online', {
+    channels: activeChannels,
     mode: config.workspace.defaultMode,
     defaultCwd: config.workspace.defaultCwd,
     projectAliases: Object.keys(config.projects),

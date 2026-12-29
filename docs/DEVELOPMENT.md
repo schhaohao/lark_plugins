@@ -55,9 +55,12 @@ sequenceDiagram
 | `src/adapters/workspace-tools.ts` | 严格限定在当前群 `cwd` 内的沙箱只读工具（`list_files` / `read_file` / `grep_search`） |
 | `src/adapters/custom-cli.ts` | 通用外部 CLI / Harness 驱动（支持 `{{cwd}}` / `{{mode}}` / `{{session_id}}` / `{{prompt}}`） |
 | `src/feishu/gateway.ts` | 动态 N 条飞书 `WSClient` 托管、自动探测 `bot/v3/info`、白名单校验、附件下载、`<at>` 双向映射 |
-| `src/feishu/card-streamer.ts` | 节流交互卡片更新器（350ms 防抖、24KB 自动分段续卡、撤回与中止状态） |
+| `src/feishu/card-streamer.ts` | 飞书节流交互卡片更新器（350ms 防抖、24KB 自动分段续卡、撤回与中止状态） |
+| `src/telegram/gateway.ts` | 动态 N 个 Telegram Bot (`grammY`) 长轮询托管、自动探测 `getMe().can_read_all_group_messages`、去重、白名单、附件下载、Forum Topics 隔离 |
+| `src/telegram/streamer.ts` | Telegram 1s 节流流式编辑、安全 HTML 渲染与纯文本降级、3900 字自动拆条、429 `retry_after` 退避 |
+| `src/channels/composite-transport.ts` | 多渠道路由层（按 `chatId` 前缀分发至 Feishu 或 Telegram） |
 | `src/local-transport.ts` | 本地终端多色模拟器（`--local` / `--mock`） |
-| `src/doctor.ts` | `npm run doctor` / `npm run doctor:feishu` 上线前体检工具 |
+| `src/doctor.ts` | `npm run doctor` / `doctor:feishu` / `doctor:telegram` 上线前体检工具 |
 
 ---
 
@@ -153,6 +156,7 @@ npm run build          # 编译输出至 dist/
 npm test               # 运行 Node 原生单元测试与集成测试（test/*.test.ts）
 npm run doctor         # 检查本机环境、配置、CLI 与项目目录
 npm run doctor:feishu  # 额外在线校验所有启用的飞书应用凭证与 open_id
+npm run doctor:telegram # 额外在线校验所有启用的 Telegram Bot Token 与隐私模式状态
 npm run dev:mock       # 零 Token 本地终端模拟多 Agent 群聊
 npm run dev:local      # 本地终端驱动真实 CLI / API（支持 --room <id> 模拟不同群）
 ```
