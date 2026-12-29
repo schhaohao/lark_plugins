@@ -8,6 +8,8 @@
     "dev": "tsx src/index.ts",
     "dev:local": "tsx src/index.ts --local",
     "dev:mock": "tsx src/index.ts --local --mock",
+    "doctor": "tsx src/doctor.ts",
+    "doctor:feishu": "tsx src/doctor.ts --check-feishu",
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",

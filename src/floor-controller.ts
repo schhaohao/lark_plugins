@@ -11,6 +11,7 @@ import {
 import type { HubStore } from './store.js';
 import type {
   AgentAdapter,
+  Attachment,
   BotId,
   BossMessageInput,
   HubConfig,
@@ -18,6 +19,7 @@ import type {
   RoomMode,
   TurnStreamHandle,
 } from './types.js';
+import { isGitRepository, WorktreeManager } from './worktree.js';
 
 const log = createLogger('floor-controller');
 
@@ -40,6 +42,7 @@ export class FloorController {
     private readonly store: HubStore,
     private readonly adapters: Record<BotId, AgentAdapter>,
     private readonly transport: MessageTransport,
+    private readonly worktrees: WorktreeManager = new WorktreeManager(),
   ) {}
 
   private getAllEnabledBotIds(): BotId[] {
@@ -107,15 +110,18 @@ export class FloorController {
   async handleBossMessage(input: BossMessageInput): Promise<void> {
     const { chatId } = input;
     const text = input.text.trim();
-    if (!text) return;
+    const attachments = input.attachments ?? [];
+    if (!text && attachments.length === 0) return;
 
     const state = this.ensureRoomState(chatId);
     const rt = this.getRuntime(chatId);
     rt.lastBossMessageId = input.messageId;
 
-    // 1. Check built-in slash / natural commands first
-    const handledCommand = await this.tryHandleCommand(chatId, text, input.messageId);
-    if (handledCommand) return;
+    // 1. Check built-in slash / natural commands first (when text is present)
+    if (text) {
+      const handledCommand = await this.tryHandleCommand(chatId, text, input.messageId);
+      if (handledCommand) return;
+    }
 
     // 2. Boss preemption: bump epoch, abort any active stale agent run, reset queue & turn counter
     const nextEpoch = this.store.bumpEpoch(chatId);
@@ -140,13 +146,16 @@ export class FloorController {
     ]).filter((id) => this.config.bots[id]?.enabled && Boolean(this.adapters[id]));
 
     // 4. Append Boss message into shared GroupBus transcript
+    const contentToStore =
+      text || `（发送了 ${attachments.length} 个附件，请查看并分析）`;
     this.store.appendMessage({
       chatId,
       feishuMessageId: input.messageId,
       senderRole: 'boss',
       senderName: input.senderName || this.config.room.bossName,
-      content: text,
+      content: contentToStore,
       mentions: combinedMentions,
+      attachments,
       epochId: nextEpoch,
     });
 
@@ -361,6 +370,91 @@ export class FloorController {
       return true;
     }
 
+    // Git Worktree isolation: /worktree on | off | status | clean
+    const wtMatch = /^\/worktree(?:\s+(on|off|status|clean(?:\s+--force)?))?$/i.exec(text);
+    if (wtMatch) {
+      const sub = (wtMatch[1] || 'status').toLowerCase();
+      if (sub === 'on') {
+        if (!(await isGitRepository(state.cwd))) {
+          await this.transport.sendNotice(
+            chatId,
+            primaryBot,
+            `当前工作目录不是 Git 仓库，无法开启 Worktree 隔离：\`${state.cwd}\``,
+            { replyToMessageId, title: 'Worktree 开启失败' },
+          );
+          return true;
+        }
+        this.store.updateRoomState(chatId, { worktreeEnabled: true });
+        this.store.clearRoomSessions(chatId);
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `已开启本群 **Git Worktree 隔离**。进入 \`/mode work\` 执行任务时，每位下属将在独立分支 \`lark/<群>/<botId>\` 下写代码，互不覆盖。\n已重置本群会话以确保绑定到各自 Worktree。`,
+          { replyToMessageId, title: 'Worktree 隔离已开启' },
+        );
+        return true;
+      }
+
+      if (sub === 'off') {
+        this.store.updateRoomState(chatId, { worktreeEnabled: false });
+        this.store.clearRoomSessions(chatId);
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `已关闭本群 Git Worktree 隔离，下属将回到主目录 \`${state.cwd}\` 工作（已创建的分支与目录保留，如需清理请发 \`/worktree clean\`）。`,
+          { replyToMessageId, title: 'Worktree 隔离已关闭' },
+        );
+        return true;
+      }
+
+      if (sub.startsWith('clean')) {
+        const force = sub.includes('--force');
+        const res = await this.worktrees.cleanRoomWorktrees(
+          state.cwd,
+          chatId,
+          this.getAllEnabledBotIds(),
+          { force },
+        );
+        const lines = [
+          `- 已清理：${res.removed.length > 0 ? res.removed.join(', ') : '无'}`,
+          `- 跳过（存在未提交修改）：${res.skippedDirty.length > 0 ? res.skippedDirty.join(', ') : '无'}`,
+        ];
+        if (res.skippedDirty.length > 0 && !force) {
+          lines.push(`如需强制删除未提交目录，请发 \`/worktree clean --force\`。`);
+        }
+        await this.transport.sendNotice(chatId, primaryBot, lines.join('\n'), {
+          replyToMessageId,
+          title: 'Worktree 清理结果',
+        });
+        return true;
+      }
+
+      // status
+      const statuses = await this.worktrees.getRoomWorktreeStatuses(
+        state.cwd,
+        chatId,
+        this.getAllEnabledBotIds(),
+      );
+      const body =
+        statuses.length === 0
+          ? `当前目录 \`${state.cwd}\` 不是 Git 仓库（Worktree 状态：${state.worktreeEnabled ? '已开启' : '未开启'}）。`
+          : [
+              `本群 Worktree 隔离：**${state.worktreeEnabled ? '已开启' : '未开启'}**（仅在 \`/mode work\` 下激活隔离写）`,
+              ...statuses.map((s) => {
+                if (!s.exists) {
+                  return `- **${s.botId}**：尚未创建（将在首次执行任务时自动建立分支 \`${s.branch}\`）`;
+                }
+                const dirty = s.dirtyFiles.length > 0 ? `${s.dirtyFiles.length} 个未提交变更` : '工作区干净';
+                return `- **${s.botId}**：分支 \`${s.branch}\` · 领先 HEAD ${s.aheadCount} 次提交 · ${dirty}\n  路径：\`${s.path}\``;
+              }),
+            ].join('\n');
+      await this.transport.sendNotice(chatId, primaryBot, body, {
+        replyToMessageId,
+        title: 'Git Worktree 状态',
+      });
+      return true;
+    }
+
     // Status: /status
     if (lower === '/status') {
       const enabled = this.getAllEnabledBotIds();
@@ -376,6 +470,7 @@ export class FloorController {
         `- **群 ID**：\`${chatId}\`${presetName ? `（${presetName}）` : ''}`,
         `- **工作目录**：\`${state.cwd}\``,
         `- **模式**：\`${state.mode}\`（${state.mode === 'discuss' ? '只读讨论' : '授权执行'}）`,
+        `- **Worktree 隔离**：${state.worktreeEnabled ? '开启（并发改代码自动分分支）' : '关闭'}`,
         `- **默认主力发言顺位**：${defaultSpeakers.map((id) => this.config.bots[id]?.displayName || id).join(' → ')}`,
         `- **自主轮数上限**：${state.maxAutoTurns} 轮（本轮已进行 ${rt.autoTurnCount} 轮）`,
         `- **状态**：${state.paused ? '已暂停' : rt.activeBot ? `正在发言：${rt.activeBot}` : '空闲'}`,
@@ -394,6 +489,7 @@ export class FloorController {
         `**多 Agent 项目群快捷指令**`,
         `- 直接发消息（无需 @）：本群主力下属依次有序讨论`,
         `- \`@下属名\`：仅点名指定下属回复（可随时唤醒替补席下属）`,
+        `- 直接发图片或文件：自动下载并透传给所有下属看图排障`,
         `- \`停\` 或 \`/stop\`：立刻中止当前思考并清空讨论队列`,
         `- \`继续\` 或 \`/continue\`：放行下一轮自由讨论`,
         `- \`总结\` 或 \`/summary\`：汇总讨论结论与待拍板事项`,
@@ -401,6 +497,7 @@ export class FloorController {
         `- \`/projects\`：查看快捷项目别名列表`,
         `- \`/agents\`：查看所有已接入的 AI 下属与驱动类型`,
         `- \`/mode discuss\` | \`/mode work\`：切换只读讨论 / 授权改代码模式`,
+        `- \`/worktree on|off|status|clean\`：开关或查看多 Agent 并发写代码 Git Worktree 隔离`,
         `- \`/rounds <1-30>\`：调整自主讨论轮数上限`,
         `- \`/new\`：重置本群所有下属会话开启新话题`,
         `- \`/status\`：查看当前群 ID、工作目录、模式与会话状态`,
@@ -489,10 +586,31 @@ export class FloorController {
     const state = this.ensureRoomState(chatId);
     const existingSessionId = this.store.getAgentSession(chatId, botId);
 
+    // Resolve effective working directory (isolated Git worktree when enabled in `work` mode)
+    let effectiveCwd = state.cwd;
+    let worktreeBranch: string | undefined;
+    if (state.worktreeEnabled && state.mode === 'work') {
+      try {
+        const wt = await this.worktrees.ensureBotWorktree(state.cwd, chatId, botId);
+        effectiveCwd = wt.path;
+        worktreeBranch = wt.branch;
+      } catch (err) {
+        log.warn('Falling back to shared cwd because worktree creation failed', {
+          chatId,
+          botId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const unseenAttachments: Attachment[] = unseenMessages.flatMap((m) => m.attachments ?? []);
+
     const prompt = buildIncrementalPrompt({
       bot,
       config: this.config,
       state,
+      effectiveCwd,
+      worktreeBranch,
       unseenMessages,
       hasExistingSession: Boolean(existingSessionId),
       extraInstruction,
@@ -529,8 +647,9 @@ export class FloorController {
         prompt,
         systemPrompt,
         sessionId: existingSessionId,
-        cwd: state.cwd,
+        cwd: effectiveCwd,
         mode: state.mode,
+        attachments: unseenAttachments,
         signal: abortController.signal,
       })) {
         if (this.ensureRoomState(chatId).epochId !== epochId || abortController.signal.aborted) {

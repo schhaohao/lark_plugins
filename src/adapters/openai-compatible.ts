@@ -1,16 +1,43 @@
 import crypto from 'node:crypto';
-import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, BotConfig } from '../types.js';
+import fs from 'node:fs';
+import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, Attachment, BotConfig } from '../types.js';
 import { executeReadonlyTool, READONLY_TOOL_DEFINITIONS } from './workspace-tools.js';
+
+type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
 
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  content: string | ContentPart[] | null;
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;
     type: 'function';
     function: { name: string; arguments: string };
   }>;
+}
+
+function buildUserContent(prompt: string, attachments?: Attachment[]): string | ContentPart[] {
+  const images = (attachments ?? []).filter((a) => a.kind === 'image' && fs.existsSync(a.localPath));
+  if (images.length === 0) return prompt;
+
+  const parts: ContentPart[] = [{ type: 'text', text: prompt }];
+  for (const img of images.slice(0, 4)) {
+    try {
+      const stat = fs.statSync(img.localPath);
+      if (stat.size > 4 * 1024 * 1024) continue; // skip huge images > 4MB
+      const b64 = fs.readFileSync(img.localPath).toString('base64');
+      const mime = img.mimeType || 'image/png';
+      parts.push({
+        type: 'image_url',
+        image_url: { url: `data:${mime};base64,${b64}` },
+      });
+    } catch {
+      // ignore unreadable image
+    }
+  }
+  return parts.length > 1 ? parts : prompt;
 }
 
 interface ParsedSseResult {
@@ -67,7 +94,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       this.sessions.set(sessionId, history);
     }
 
-    history.push({ role: 'user', content: params.prompt });
+    history.push({ role: 'user', content: buildUserContent(params.prompt, params.attachments) });
 
     const endpoint = `${this.botConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const maxSteps = this.botConfig.enableReadTools ? this.botConfig.maxToolSteps : 1;

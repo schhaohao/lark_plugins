@@ -108,6 +108,13 @@ export class CodexAdapter implements AgentAdapter {
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     const sandboxMode = params.mode === 'discuss' ? 'read-only' : 'workspace-write';
+    const imageArgs: string[] = [];
+    for (const att of params.attachments ?? []) {
+      if (att.kind === 'image' && att.localPath) {
+        imageArgs.push('-i', att.localPath);
+      }
+    }
+
     const args: string[] = [];
 
     if (params.sessionId) {
@@ -118,6 +125,7 @@ export class CodexAdapter implements AgentAdapter {
         '--skip-git-repo-check',
         '-c',
         `sandbox_mode="${sandboxMode}"`,
+        ...imageArgs,
         ...this.botConfig.extraArgs,
         params.sessionId,
         '-',
@@ -131,6 +139,7 @@ export class CodexAdapter implements AgentAdapter {
         sandboxMode,
         '-C',
         params.cwd,
+        ...imageArgs,
         ...this.botConfig.extraArgs,
         '-',
       );

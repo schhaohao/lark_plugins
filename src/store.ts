@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { BotId, RoomMessage, RoomMode, RoomState, SenderRole } from './types.js';
+import type { Attachment, BotId, RoomMessage, RoomMode, RoomState, SenderRole } from './types.js';
 
 export class HubStore {
   private readonly db: DatabaseSync;
@@ -27,6 +27,7 @@ export class HubStore {
         sender_name TEXT NOT NULL,
         content TEXT NOT NULL,
         mentions_json TEXT NOT NULL DEFAULT '[]',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
         epoch_id INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
@@ -53,6 +54,7 @@ export class HubStore {
         chat_id TEXT PRIMARY KEY,
         cwd TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'discuss',
+        worktree_enabled INTEGER NOT NULL DEFAULT 0,
         epoch_id INTEGER NOT NULL DEFAULT 0,
         max_auto_turns INTEGER NOT NULL DEFAULT 5,
         paused INTEGER NOT NULL DEFAULT 0,
@@ -64,6 +66,17 @@ export class HubStore {
         created_at INTEGER NOT NULL
       );
     `);
+
+    // Backwards-compatible column migrations for existing Phase 1 SQLite files
+    this.ensureColumn('room_state', 'worktree_enabled', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('room_messages', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!rows.some((r) => r.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   close(): void {
@@ -88,8 +101,8 @@ export class HubStore {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO room_state (chat_id, cwd, mode, epoch_id, max_auto_turns, paused, updated_at)
-         VALUES (?, ?, ?, 0, ?, 0, ?)`,
+        `INSERT INTO room_state (chat_id, cwd, mode, worktree_enabled, epoch_id, max_auto_turns, paused, updated_at)
+         VALUES (?, ?, ?, 0, 0, ?, 0, ?)`,
       )
       .run(chatId, defaults.cwd, defaults.mode, defaults.maxAutoTurns, now);
 
@@ -97,6 +110,7 @@ export class HubStore {
       chatId,
       cwd: defaults.cwd,
       mode: defaults.mode,
+      worktreeEnabled: false,
       epochId: 0,
       maxAutoTurns: defaults.maxAutoTurns,
       paused: false,
@@ -107,7 +121,7 @@ export class HubStore {
   getRoomState(chatId: string): RoomState | undefined {
     const row = this.db
       .prepare(
-        `SELECT chat_id, cwd, mode, epoch_id, max_auto_turns, paused, updated_at
+        `SELECT chat_id, cwd, mode, worktree_enabled, epoch_id, max_auto_turns, paused, updated_at
          FROM room_state WHERE chat_id = ?`,
       )
       .get(chatId) as
@@ -115,6 +129,7 @@ export class HubStore {
           chat_id: string;
           cwd: string;
           mode: RoomMode;
+          worktree_enabled: number;
           epoch_id: number;
           max_auto_turns: number;
           paused: number;
@@ -127,6 +142,7 @@ export class HubStore {
       chatId: row.chat_id,
       cwd: row.cwd,
       mode: row.mode,
+      worktreeEnabled: Boolean(row.worktree_enabled),
       epochId: row.epoch_id,
       maxAutoTurns: row.max_auto_turns,
       paused: Boolean(row.paused),
@@ -136,7 +152,9 @@ export class HubStore {
 
   updateRoomState(
     chatId: string,
-    patch: Partial<Pick<RoomState, 'cwd' | 'mode' | 'epochId' | 'maxAutoTurns' | 'paused'>>,
+    patch: Partial<
+      Pick<RoomState, 'cwd' | 'mode' | 'worktreeEnabled' | 'epochId' | 'maxAutoTurns' | 'paused'>
+    >,
   ): RoomState {
     const current = this.getRoomState(chatId);
     if (!current) {
@@ -150,12 +168,13 @@ export class HubStore {
     this.db
       .prepare(
         `UPDATE room_state
-         SET cwd = ?, mode = ?, epoch_id = ?, max_auto_turns = ?, paused = ?, updated_at = ?
+         SET cwd = ?, mode = ?, worktree_enabled = ?, epoch_id = ?, max_auto_turns = ?, paused = ?, updated_at = ?
          WHERE chat_id = ?`,
       )
       .run(
         next.cwd,
         next.mode,
+        next.worktreeEnabled ? 1 : 0,
         next.epochId,
         next.maxAutoTurns,
         next.paused ? 1 : 0,
@@ -182,15 +201,17 @@ export class HubStore {
     senderName: string;
     content: string;
     mentions?: string[];
+    attachments?: Attachment[];
     epochId: number;
   }): RoomMessage {
     const createdAt = Date.now();
     const mentions = input.mentions ?? [];
+    const attachments = input.attachments ?? [];
     const result = this.db
       .prepare(
         `INSERT INTO room_messages
-         (chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, epoch_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, attachments_json, epoch_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.chatId,
@@ -199,6 +220,7 @@ export class HubStore {
         input.senderName,
         input.content,
         JSON.stringify(mentions),
+        JSON.stringify(attachments),
         input.epochId,
         createdAt,
       );
@@ -211,6 +233,7 @@ export class HubStore {
       senderName: input.senderName,
       content: input.content,
       mentions,
+      attachments,
       epochId: input.epochId,
       createdAt,
     };
@@ -219,7 +242,7 @@ export class HubStore {
   getMessagesSince(chatId: string, afterId: number, limit = 50): RoomMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, epoch_id, created_at
+        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, attachments_json, epoch_id, created_at
          FROM room_messages
          WHERE chat_id = ? AND id > ?
          ORDER BY id ASC
@@ -233,6 +256,7 @@ export class HubStore {
       sender_name: string;
       content: string;
       mentions_json: string;
+      attachments_json: string | null;
       epoch_id: number;
       created_at: number;
     }>;
@@ -245,6 +269,7 @@ export class HubStore {
       senderName: row.sender_name,
       content: row.content,
       mentions: safeParseArray(row.mentions_json),
+      attachments: safeParseAttachments(row.attachments_json),
       epochId: row.epoch_id,
       createdAt: row.created_at,
     }));
@@ -253,7 +278,7 @@ export class HubStore {
   getRecentMessages(chatId: string, limit = 20): RoomMessage[] {
     const rows = this.db
       .prepare(
-        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, epoch_id, created_at
+        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, attachments_json, epoch_id, created_at
          FROM room_messages
          WHERE chat_id = ?
          ORDER BY id DESC
@@ -267,6 +292,7 @@ export class HubStore {
       sender_name: string;
       content: string;
       mentions_json: string;
+      attachments_json: string | null;
       epoch_id: number;
       created_at: number;
     }>;
@@ -279,6 +305,7 @@ export class HubStore {
       senderName: row.sender_name,
       content: row.content,
       mentions: safeParseArray(row.mentions_json),
+      attachments: safeParseAttachments(row.attachments_json),
       epochId: row.epoch_id,
       createdAt: row.created_at,
     }));
@@ -341,6 +368,16 @@ function safeParseArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeParseAttachments(raw: string | null): Attachment[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Attachment[]) : [];
   } catch {
     return [];
   }

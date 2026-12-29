@@ -44,28 +44,49 @@ export function buildIncrementalPrompt(params: {
   bot: BotConfig;
   config: HubConfig;
   state: RoomState;
+  effectiveCwd?: string;
+  worktreeBranch?: string;
   unseenMessages: RoomMessage[];
   hasExistingSession: boolean;
   extraInstruction?: string;
 }): string {
-  const { bot, config, state, unseenMessages, hasExistingSession, extraInstruction } = params;
+  const {
+    bot,
+    config,
+    state,
+    effectiveCwd,
+    worktreeBranch,
+    unseenMessages,
+    hasExistingSession,
+    extraInstruction,
+  } = params;
+
+  const cwdDisplay = effectiveCwd || state.cwd;
+  const worktreeHint = worktreeBranch
+    ? `（独立 Git Worktree 分支: ${worktreeBranch}，可安全并行改代码而不影响同事）`
+    : '';
 
   const lines: string[] = [];
 
   if (!hasExistingSession) {
     lines.push(buildSystemPrompt(bot, config, state.mode));
     lines.push('');
-    lines.push(`当前工作目录：${state.cwd}`);
+    lines.push(`当前工作目录：${cwdDisplay}${worktreeHint}`);
     lines.push('---');
   } else {
     lines.push(
-      `[群状态提醒] 当前模式: ${state.mode === 'discuss' ? '讨论模式(只读)' : '执行模式(可写)'} | 工作目录: ${state.cwd}`,
+      `[群状态提醒] 当前模式: ${state.mode === 'discuss' ? '讨论模式(只读)' : '执行模式(可写)'} | 工作目录: ${cwdDisplay}${worktreeHint}`,
     );
   }
 
   lines.push('[群聊新增消息]');
   for (const msg of unseenMessages) {
     lines.push(`[${msg.senderName}]: ${msg.content}`);
+    if (msg.attachments && msg.attachments.length > 0) {
+      for (const att of msg.attachments) {
+        lines.push(`  [附件/${att.kind}] ${att.fileName} -> 本地路径: ${att.localPath}`);
+      }
+    }
   }
 
   lines.push('');

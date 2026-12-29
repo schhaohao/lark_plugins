@@ -76,6 +76,13 @@ export interface HubConfig {
   bots: Record<BotId, BotConfig>;
 }
 
+export interface Attachment {
+  kind: 'image' | 'file';
+  localPath: string;
+  fileName: string;
+  mimeType?: string;
+}
+
 export interface RoomMessage {
   id: number;
   chatId: string;
@@ -84,6 +91,7 @@ export interface RoomMessage {
   senderName: string;
   content: string;
   mentions: string[];
+  attachments?: Attachment[];
   epochId: number;
   createdAt: number;
 }
@@ -92,6 +100,7 @@ export interface RoomState {
   chatId: string;
   cwd: string;
   mode: RoomMode;
+  worktreeEnabled: boolean;
   epochId: number;
   maxAutoTurns: number;
   paused: boolean;
@@ -112,6 +121,7 @@ export interface AgentTurnParams {
   sessionId?: string;
   cwd: string;
   mode: RoomMode;
+  attachments?: Attachment[];
   signal: AbortSignal;
 }
 
@@ -148,4 +158,5 @@ export interface BossMessageInput {
   senderName?: string;
   text: string;
   explicitMentions?: BotId[];
+  attachments?: Attachment[];
 }

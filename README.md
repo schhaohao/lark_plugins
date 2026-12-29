@@ -16,7 +16,10 @@
 
 并且**同一套机器人可以同时拉进多个不同的项目群**：群 A 绑定项目 A 目录，群 B 绑定项目 B 目录，目录、对话记录与 Agent 会话按 `chat_id` 彻底隔离。
 
-> 📘 完整竞品痛点分析、产品亮点、架构图与状态机设计详见 **[DESIGN.md](./DESIGN.md)**。
+> 📘 文档导航：
+> - **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)** — 飞书多机器人创建、权限 JSON 一键导入、WebSocket 联调与首次实测 6 步验收清单
+> - **[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)** — 系统分层架构、SQLite 数据模型、状态机不变量与自定义驱动插件开发指南
+> - **[DESIGN.md](./DESIGN.md)** — 竞品痛点分析、产品亮点与完整技术方案 RFC
 
 ---
 
@@ -34,8 +37,9 @@
 - **本地 Group Bus + 拟人化发言权调度（Floor Controller）**：
   - 单进程 SQLite 总线绕过飞书“Bot 互不可见”的限制，按独立游标仅增量投喂新消息，省 Token；
   - 显式 `@` 优先 + 顺位接力 + `[PASS]` 零发卡静默 + `epoch_id` 老板随时插话抢占打断 + 自主讨论轮数熔断刹车。
-- **两阶段工作流（讨论 → 执行）**：默认 `discuss` 模式只读本地仓库；老板拍板后发 `/mode work` 放开写权限。
-- **零公网服务器**：采用飞书 WebSocket 长连接跑在本机，CLI 驱动直接复用本机已登录订阅账号。
+- **两阶段工作流 + Git Worktree 并发隔离**：默认 `discuss` 模式只读本地仓库；老板拍板后发 `/mode work` 与 `/worktree on`，每位下属自动在独立分支 `lark/<群>/<botId>` 写代码，互不覆盖。
+- **飞书图片/文件附件透传**：直接往群里发报错截图或文件，自动落盘并透传给所有下属（Codex 原生 `-i`、OpenAI-compatible 视觉编码、Claude/AGY 路径读取）。
+- **零公网服务器 + 一键体检**：采用飞书 WebSocket 长连接跑在本机，提供 `npm run doctor` / `npm run doctor:feishu` 上线前一键诊断。
 
 ---
 
@@ -70,17 +74,19 @@ npm run dev:local
 4. 在 **「事件与回调」** 中选择 **「使用长连接接收事件（WebSocket）」**，订阅事件 `im.message.receive_v1`；
 5. 发布应用，建好你的「项目 A 群」「项目 B 群」，把机器人拉进群即可。
 
-#### 2. 填写配置并启动
+#### 2. 填写配置、体检并启动
 
 ```bash
 cp .env.example .env
 cp config.example.yaml config.yaml
 # 在 config.yaml 中按需启用 agents、配置 projects 项目别名与 rooms 预设
 # 在 .env 中填入飞书 App 凭证、API Key（如 DeepSeek/Grok）与你的 BOSS_OPEN_IDS
-npm run dev
+
+npm run doctor:feishu   # 一键体检：校验本地 CLI、目录与所有飞书应用连通性
+npm run dev             # 启动长连接服务
 ```
 
-> 小技巧：在任意群里发 `/status` 会打印该群的 `chat_id`，可直接贴进 `config.yaml` 的 `rooms:` 做永久绑定；或者直接在群里发 `/cwd <路径或项目别名>` 动态绑定。
+> 详细权限 JSON 与排错步骤见 **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)**。
 
 ---
 
@@ -97,6 +103,7 @@ npm run dev
 | `/projects` | 查看所有已配置的项目短别名 |
 | `/agents` | 查看当前已接入的全部 AI 下属、驱动类型与主力/替补角色 |
 | `/mode discuss` \| `/mode work` | 切换「只读讨论模式」与「授权改代码模式」 |
+| `/worktree on\|off\|status\|clean` | 开启/关闭/查看/清理多 Agent 并发改代码 Git Worktree 隔离 |
 | `/rounds <1-30>` | 动态调整自主讨论轮数上限（默认 5 轮） |
 | `/new` | 清空本群所有下属会话，开启新话题 |
 | `/status` / `/help` | 查看当前群 ID、目录、模式、会话状态或指令列表 |
@@ -133,8 +140,8 @@ src/
 - [x] 竞品调研、飞书多机器人机制验证与架构设计（见 [DESIGN.md](./DESIGN.md)）
 - [x] **Phase 1 (MVP)**：多机器人 WebSocket 长连接托管 + `GroupBus` + `FloorController` + 节流流式卡片 + 本地模拟器
 - [x] **Phase 1.5（可扩展升级）**：动态 N-Agent 驱动注册表（`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` 含沙箱只读工具 / `custom-cli`）+ 多项目群 `projects`/`rooms` 彻底隔离 + 主力/替补席机制
-- [ ] **Phase 2**：常驻双向流免冷启动（`stream-json` / `codex app-server`）+ Git Worktree 并发改代码隔离 + 图片附件透传
-- [ ] **Phase 3**：手机端飞书卡片按钮审批危险命令（ACP / 交互回调）+ 外部 NPM 驱动插件自动发现
+- [x] **Phase 2（并发工程化与联调体验）**：Git Worktree 并发写代码隔离（`/worktree`）+ 飞书图片/文件附件下载透传 + `npm run doctor` 上线前体检 + 完整实测与开发文档
+- [ ] **Phase 3**：常驻双向流免冷启动（`stream-json` / `codex app-server`）+ 手机端飞书卡片按钮审批危险命令（ACP / 交互回调）+ 外部 NPM 驱动插件自动发现
 
 ## License
 

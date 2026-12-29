@@ -90,6 +90,7 @@ test('buildIncrementalPrompt includes full handbook only on first turn', () => {
     chatId: 'c1',
     cwd: '/repo',
     mode: 'discuss',
+    worktreeEnabled: false,
     epochId: 1,
     maxAutoTurns: 5,
     paused: false,

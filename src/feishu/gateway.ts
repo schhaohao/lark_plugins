@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { createLogger } from '../logger.js';
 import type { HubStore } from '../store.js';
 import type {
+  Attachment,
   BotConfig,
   BotId,
   BossMessageInput,
@@ -201,19 +204,27 @@ export class FeishuGateway implements MessageTransport {
         this.lastBossOpenIdByChat.set(message.chat_id, senderOpenId);
       }
 
-      const { text, explicitMentions } = this.parseFeishuMessageContent(
+      const { text, explicitMentions, resourceRefs } = this.parseFeishuMessageContent(
         message.message_type || 'text',
         message.content || '',
         message.mentions || [],
       );
 
-      if (!text.trim()) return;
+      const attachments = await this.downloadMessageAttachments(
+        receivedByBotId,
+        message.chat_id,
+        message.message_id,
+        resourceRefs,
+      );
+
+      if (!text.trim() && attachments.length === 0) return;
 
       log.info('Received Boss message from Feishu', {
         chatId: message.chat_id,
         messageId: message.message_id,
         receivedByBotId,
         explicitMentions,
+        attachments: attachments.length,
         preview: text.slice(0, 80),
       });
 
@@ -225,6 +236,7 @@ export class FeishuGateway implements MessageTransport {
           senderName: this.config.room.bossName,
           text,
           explicitMentions,
+          attachments,
         });
       }
     } catch (err) {
@@ -239,15 +251,39 @@ export class FeishuGateway implements MessageTransport {
     msgType: string,
     rawContent: string,
     mentions: FeishuMentionItem[],
-  ): { text: string; explicitMentions: BotId[] } {
+  ): {
+    text: string;
+    explicitMentions: BotId[];
+    resourceRefs: Array<{ kind: 'image' | 'file'; key: string; fileName: string }>;
+  } {
     let text = '';
+    const resourceRefs: Array<{ kind: 'image' | 'file'; key: string; fileName: string }> = [];
 
     try {
       const parsed = JSON.parse(rawContent) as Record<string, unknown>;
       if (msgType === 'text' && typeof parsed.text === 'string') {
         text = parsed.text;
+      } else if (msgType === 'image' && typeof parsed.image_key === 'string') {
+        resourceRefs.push({
+          kind: 'image',
+          key: parsed.image_key,
+          fileName: `${parsed.image_key}.png`,
+        });
+      } else if (msgType === 'file' && typeof parsed.file_key === 'string') {
+        resourceRefs.push({
+          kind: 'file',
+          key: parsed.file_key,
+          fileName:
+            typeof parsed.file_name === 'string' && parsed.file_name
+              ? parsed.file_name
+              : `${parsed.file_key}.bin`,
+        });
       } else if (msgType === 'post') {
-        text = extractPostText(parsed);
+        const post = extractPostContent(parsed);
+        text = post.text;
+        for (const imgKey of post.imageKeys) {
+          resourceRefs.push({ kind: 'image', key: imgKey, fileName: `${imgKey}.png` });
+        }
       } else {
         text = typeof parsed.text === 'string' ? parsed.text : '';
       }
@@ -268,7 +304,52 @@ export class FeishuGateway implements MessageTransport {
       }
     }
 
-    return { text: text.trim(), explicitMentions };
+    return { text: text.trim(), explicitMentions, resourceRefs };
+  }
+
+  private async downloadMessageAttachments(
+    receivedByBotId: BotId,
+    chatId: string,
+    messageId: string,
+    refs: Array<{ kind: 'image' | 'file'; key: string; fileName: string }>,
+  ): Promise<Attachment[]> {
+    if (refs.length === 0) return [];
+    const conn = this.connections.get(receivedByBotId) ?? this.connections.values().next().value;
+    if (!conn) return [];
+
+    const safeChat = chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const baseDir = path.join(path.dirname(this.config.storage.dbPath), 'attachments', safeChat);
+    fs.mkdirSync(baseDir, { recursive: true });
+
+    const out: Attachment[] = [];
+    for (const ref of refs) {
+      const safeName = ref.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const localPath = path.join(baseDir, `${Date.now()}-${safeName}`);
+      try {
+        const res = (await conn.client.im.v1.messageResource.get({
+          path: { message_id: messageId, file_key: ref.key },
+          params: { type: ref.kind },
+        })) as { writeFile?: (p: string) => Promise<unknown> };
+
+        if (typeof res?.writeFile === 'function') {
+          await res.writeFile(localPath);
+          out.push({
+            kind: ref.kind,
+            localPath,
+            fileName: ref.fileName,
+            mimeType: ref.kind === 'image' ? 'image/png' : undefined,
+          });
+        }
+      } catch (err) {
+        log.warn('Failed to download Feishu message attachment', {
+          chatId,
+          messageId,
+          fileKey: ref.key,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return out;
   }
 
   private matchMentionToBot(m: FeishuMentionItem): BotConfig | undefined {
@@ -346,7 +427,10 @@ export class FeishuGateway implements MessageTransport {
   }
 }
 
-function extractPostText(parsed: Record<string, unknown>): string {
+function extractPostContent(parsed: Record<string, unknown>): {
+  text: string;
+  imageKeys: string[];
+} {
   // Feishu post message may have { title, content } directly or nested under locale key (zh_cn / en_us)
   const root =
     (parsed.zh_cn as Record<string, unknown> | undefined) ||
@@ -354,6 +438,7 @@ function extractPostText(parsed: Record<string, unknown>): string {
     parsed;
 
   const lines: string[] = [];
+  const imageKeys: string[] = [];
   if (typeof root.title === 'string' && root.title.trim()) {
     lines.push(root.title.trim());
   }
@@ -371,10 +456,12 @@ function extractPostText(parsed: Record<string, unknown>): string {
         segments.push(`@${n.user_name}`);
       } else if (n.tag === 'a' && typeof n.text === 'string') {
         segments.push(n.text);
+      } else if (n.tag === 'img' && typeof n.image_key === 'string') {
+        imageKeys.push(n.image_key);
       }
     }
     if (segments.length > 0) lines.push(segments.join(''));
   }
 
-  return lines.join('\n').trim();
+  return { text: lines.join('\n').trim(), imageKeys };
 }
