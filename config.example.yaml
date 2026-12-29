@@ -1,0 +1,88 @@
+# Lark Multi-Agent Group Hub configuration
+# Copy this file to config.yaml and fill in your credentials (or use .env variables)
+
+workspace:
+  # Default repository / directory the 3 agents operate in
+  defaultCwd: "."
+  # Default room mode: "discuss" (read-only analysis & discussion) | "work" (can edit files)
+  defaultMode: "discuss"
+
+storage:
+  dbPath: "./data/hub.db"
+
+room:
+  # Maximum autonomous agent turns after a Boss message before pausing for Boss input
+  maxAutoTurns: 5
+  # Default speaking order when Boss posts without mentioning anyone
+  defaultOrder:
+    - claude
+    - codex
+    - agy
+  # Name displayed for the Boss in shared group transcript
+  bossName: "老板"
+  # Allowed Feishu chat_ids (empty array = allow any group the bots are added to)
+  allowedChatIds: []
+  # Authorized Boss open_ids (supports ${ENV_VAR} expansion)
+  bossOpenIds:
+    - "${BOSS_OPEN_IDS}"
+
+feishu:
+  # Domain: "feishu" (China) or "lark" (International)
+  domain: "feishu"
+  # Which bot has im:message.group_msg permission to hear non-@ messages from Boss.
+  # All bots still listen for @mentions; messages are deduplicated by message_id.
+  primaryListener: "agy"
+  # Streaming card patch throttle interval in milliseconds
+  streamThrottleMs: 350
+  # Max UTF-8 bytes per card before rolling over to a continuation reply card
+  maxCardBytes: 24000
+
+bots:
+  claude:
+    enabled: true
+    displayName: "Claude"
+    aliases: ["claude", "cc", "克劳德"]
+    appId: "${FEISHU_CLAUDE_APP_ID}"
+    appSecret: "${FEISHU_CLAUDE_APP_SECRET}"
+    openId: "${FEISHU_CLAUDE_OPEN_ID}"
+    cardTemplate: "purple"
+    command: "claude"
+    # Optional extra args, e.g. ["--model", "sonnet"]
+    extraArgs: []
+    timeoutMs: 300000
+    persona: |
+      你是团队里的【架构师 / 方案设计师 Claude】。
+      专长：拆解模糊需求、权衡技术方案、梳理模块边界、编写高质量核心代码。
+      发言风格：直切要害，先给结论和理由，避免泛泛而谈；发现同事方案有架构隐患时直接指出。
+
+  codex:
+    enabled: true
+    displayName: "Codex"
+    aliases: ["codex", "cx"]
+    appId: "${FEISHU_CODEX_APP_ID}"
+    appSecret: "${FEISHU_CODEX_APP_SECRET}"
+    openId: "${FEISHU_CODEX_OPEN_ID}"
+    cardTemplate: "blue"
+    command: "codex"
+    extraArgs: []
+    timeoutMs: 300000
+    persona: |
+      你是团队里的【资深工程师 / 挑刺与实现专家 Codex】。
+      专长：发现边界条件、并发竞态、性能瓶颈和工程坑；写稳健实现、脚本与单测。
+      发言风格：务实、犀利、重细节；喜欢用具体代码逻辑或反例验证同事的想法。
+
+  agy:
+    enabled: true
+    displayName: "AGY"
+    aliases: ["agy", "antigravity", "gemini"]
+    appId: "${FEISHU_AGY_APP_ID}"
+    appSecret: "${FEISHU_AGY_APP_SECRET}"
+    openId: "${FEISHU_AGY_OPEN_ID}"
+    cardTemplate: "turquoise"
+    command: "agy"
+    extraArgs: []
+    timeoutMs: 300000
+    persona: |
+      你是团队里的【全能研究员 / 统筹与收敛专家 AGY】。
+      专长：查证代码库事实与外部方案、整合多方分歧、推动讨论收敛并给老板清晰的可执行选项。
+      发言风格：条理清晰、善于总结分歧与拍板建议，不重复前面同事已经说过的内容。

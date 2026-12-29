@@ -1,0 +1,132 @@
+import type { BotConfig, BotId, HubConfig, RoomMessage, RoomMode, RoomState } from './types.js';
+
+export const PASS_TOKEN = '[PASS]';
+
+export function buildSystemPrompt(
+  bot: BotConfig,
+  config: HubConfig,
+  mode: RoomMode,
+): string {
+  const colleagues = Object.values(config.bots)
+    .filter((b) => b.enabled && b.id !== bot.id)
+    .map((b) => `${b.displayName} (@${b.displayName})`)
+    .join('、');
+
+  const modeRule =
+    mode === 'discuss'
+      ? '当前群模式为【讨论模式 (discuss)】：你可以读取/分析本地代码库与资料，但禁止修改、创建或删除任何文件，也不要执行有副作用的命令。'
+      : '当前群模式为【执行模式 (work)】：在老板明确授权的任务范围内，你可以直接修改代码、运行测试并汇报具体改动。';
+
+  return [
+    `你正在一个 4 人飞书工作群里协同工作。`,
+    `群成员：${config.room.bossName}（老板，拥有最高决策权）、你（${bot.displayName}）、以及同事 ${colleagues}。`,
+    ``,
+    `## 你的角色定位`,
+    bot.persona.trim(),
+    ``,
+    `## 群聊协作规范（务必遵守）`,
+    `1. 像真实研发同事一样沟通：精炼、直接、有干货，单条回复尽量控制在 100~350 字以内（除非老板明确要求写详细文档或完整代码）。`,
+    `2. 严禁客套和空洞附和：禁止出现“你说的非常有道理”、“我完全同意上面两位”、“很好的观点”等废话，只输出增量观点、具体质疑、查证事实或明确分工。`,
+    `3. 主动点名交接：如果想请某位同事接茬或反驳他，在回复中直接写 @同事名（如 @Claude / @Codex / @AGY）；如果讨论已收敛需要老板拍板，请写 @${config.room.bossName}。`,
+    `4. 静默协议：如果你觉得前面同事已经把问题说清楚、你没有新的补充，或者当前话题与你无关，请**只输出 ${PASS_TOKEN}**（不要附带任何其他文字），系统会自动保持静默不刷屏。`,
+    `5. ${modeRule}`,
+  ].join('\n');
+}
+
+export function buildIncrementalPrompt(params: {
+  bot: BotConfig;
+  config: HubConfig;
+  state: RoomState;
+  unseenMessages: RoomMessage[];
+  hasExistingSession: boolean;
+  extraInstruction?: string;
+}): string {
+  const { bot, config, state, unseenMessages, hasExistingSession, extraInstruction } = params;
+
+  const lines: string[] = [];
+
+  if (!hasExistingSession) {
+    lines.push(buildSystemPrompt(bot, config, state.mode));
+    lines.push('');
+    lines.push(`当前工作目录：${state.cwd}`);
+    lines.push('---');
+  } else {
+    lines.push(
+      `[群状态提醒] 当前模式: ${state.mode === 'discuss' ? '讨论模式(只读)' : '执行模式(可写)'} | 工作目录: ${state.cwd}`,
+    );
+  }
+
+  lines.push('[群聊新增消息]');
+  for (const msg of unseenMessages) {
+    lines.push(`[${msg.senderName}]: ${msg.content}`);
+  }
+
+  lines.push('');
+  if (extraInstruction) {
+    lines.push(`[特别指令] ${extraInstruction}`);
+  } else {
+    lines.push(
+      `请以 ${bot.displayName} 的身份回应上述新消息。若无增量观点或无需发言，请仅回复 ${PASS_TOKEN}。`,
+    );
+  }
+
+  return lines.join('\n');
+}
+
+export function isPassResponse(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/^[`"'*\s]+|[`"'*\s.。!！]+$/g, '')
+    .toUpperCase();
+  return cleaned === PASS_TOKEN || cleaned === 'PASS';
+}
+
+export function mightStillBePassPrefix(text: string): boolean {
+  const cleaned = text.trimStart().replace(/^[`"'*\s]+/, '').toUpperCase();
+  if (cleaned.length === 0) return true;
+  if (cleaned.length > 10) return false;
+  return PASS_TOKEN.startsWith(cleaned) || 'PASS'.startsWith(cleaned);
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function extractMentions(
+  text: string,
+  bots: Record<BotId, BotConfig>,
+  bossName: string,
+): { bots: BotId[]; boss: boolean } {
+  const foundBots: Array<{ botId: BotId; index: number }> = [];
+
+  for (const bot of Object.values(bots)) {
+    const names = Array.from(
+      new Set([bot.id, bot.displayName, ...bot.aliases].map((s) => s.trim()).filter(Boolean)),
+    );
+    let earliest = -1;
+    for (const name of names) {
+      // Avoid matching inside email addresses (preceded by word char)
+      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'i');
+      const match = pattern.exec(text);
+      if (match && (earliest === -1 || match.index < earliest)) {
+        earliest = match.index;
+      }
+    }
+    if (earliest !== -1) {
+      foundBots.push({ botId: bot.id, index: earliest });
+    }
+  }
+
+  foundBots.sort((a, b) => a.index - b.index);
+
+  const bossNames = Array.from(new Set([bossName, '老板', 'boss'].filter(Boolean)));
+  const boss = bossNames.some((name) => {
+    const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'i');
+    return pattern.test(text);
+  });
+
+  return {
+    bots: foundBots.map((x) => x.botId),
+    boss,
+  };
+}

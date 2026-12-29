@@ -1,0 +1,322 @@
+import type * as lark from '@larksuiteoapi/node-sdk';
+import { createLogger } from '../logger.js';
+import type { BotConfig, BotId, TurnStreamHandle } from '../types.js';
+
+const log = createLogger('card-streamer');
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replaces @Claude / @Codex / @AGY / @老板 with native Feishu interactive card <at id=open_id></at> tags
+ * whenever an open_id is known, giving a native blue highlight in group chat.
+ */
+export function renderFeishuCardMentions(
+  markdown: string,
+  bots: Record<BotId, BotConfig>,
+  bossName: string,
+  bossOpenId?: string,
+): string {
+  let out = markdown;
+
+  for (const bot of Object.values(bots)) {
+    const names = Array.from(
+      new Set([bot.displayName, bot.id, ...bot.aliases].map((s) => s.trim()).filter(Boolean)),
+    );
+    for (const name of names) {
+      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
+      const replacement = bot.openId ? `<at id=${bot.openId}></at>` : `**@${bot.displayName}**`;
+      out = out.replace(pattern, replacement);
+    }
+  }
+
+  if (bossOpenId) {
+    const bossNames = Array.from(new Set([bossName, '老板', 'boss'].filter(Boolean)));
+    for (const name of bossNames) {
+      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
+      out = out.replace(pattern, `<at id=${bossOpenId}></at>`);
+    }
+  }
+
+  return out;
+}
+
+export function splitMarkdownByBytes(markdown: string, maxBytes: number): string[] {
+  if (Buffer.byteLength(markdown, 'utf8') <= maxBytes) {
+    return [markdown];
+  }
+
+  const chunks: string[] = [];
+  const lines = markdown.split('\n');
+  let current = '';
+
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      current = candidate;
+    } else {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      // If a single line still exceeds maxBytes, slice by character length conservatively
+      if (Buffer.byteLength(line, 'utf8') > maxBytes) {
+        let slice = '';
+        for (const ch of line) {
+          if (Buffer.byteLength(slice + ch, 'utf8') > maxBytes) {
+            chunks.push(slice);
+            slice = ch;
+          } else {
+            slice += ch;
+          }
+        }
+        current = slice;
+      } else {
+        current = line;
+      }
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [''];
+}
+
+export function buildInteractiveCard(params: {
+  title: string;
+  template: string;
+  markdown: string;
+  footer?: string;
+}): string {
+  const elements: Array<Record<string, unknown>> = [
+    {
+      tag: 'markdown',
+      content: params.markdown || '…',
+    },
+  ];
+
+  if (params.footer) {
+    elements.push({
+      tag: 'note',
+      elements: [{ tag: 'plain_text', content: params.footer }],
+    });
+  }
+
+  return JSON.stringify({
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      title: {
+        tag: 'plain_text',
+        content: params.title,
+      },
+      template: params.template || 'blue',
+    },
+    elements,
+  });
+}
+
+export interface FeishuCardStreamerOptions {
+  client: lark.Client;
+  chatId: string;
+  bot: BotConfig;
+  allBots: Record<BotId, BotConfig>;
+  bossName: string;
+  bossOpenId?: string;
+  throttleMs: number;
+  maxCardBytes: number;
+  initialStatus?: string;
+}
+
+export class FeishuCardStreamer implements TurnStreamHandle {
+  private messageId: string | undefined;
+  private latestMarkdown = '';
+  private latestStatus: string;
+  private lastFlushedAt = 0;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(private readonly opts: FeishuCardStreamerOptions) {
+    this.latestStatus = opts.initialStatus || '思考中…';
+  }
+
+  async init(): Promise<void> {
+    const content = buildInteractiveCard({
+      title: `${this.opts.bot.displayName} · ${this.latestStatus}`,
+      template: this.opts.bot.cardTemplate,
+      markdown: '_正在思考…_',
+    });
+
+    const resp = await this.opts.client.im.v1.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: this.opts.chatId,
+        msg_type: 'interactive',
+        content,
+      },
+    });
+    this.messageId = resp.data?.message_id;
+    this.lastFlushedAt = Date.now();
+  }
+
+  async update(markdown: string, status?: string): Promise<void> {
+    if (this.closed) return;
+    this.latestMarkdown = markdown;
+    if (status) this.latestStatus = status;
+
+    const elapsed = Date.now() - this.lastFlushedAt;
+    if (elapsed >= this.opts.throttleMs) {
+      this.clearTimer();
+      this.enqueuePatch(false);
+    } else if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        if (!this.closed) {
+          this.enqueuePatch(false);
+        }
+      }, this.opts.throttleMs - elapsed);
+    }
+  }
+
+  async finish(finalMarkdown: string, status = '已回复'): Promise<string | undefined> {
+    if (this.closed) return this.messageId;
+    this.closed = true;
+    this.clearTimer();
+
+    const rendered = renderFeishuCardMentions(
+      finalMarkdown,
+      this.opts.allBots,
+      this.opts.bossName,
+      this.opts.bossOpenId,
+    );
+    const chunks = splitMarkdownByBytes(rendered, this.opts.maxCardBytes);
+
+    this.latestMarkdown = chunks[0];
+    this.latestStatus = status;
+    this.enqueuePatch(true);
+    await this.writeChain;
+
+    // If output exceeds Feishu card byte limit, send continuation cards
+    for (let i = 1; i < chunks.length; i++) {
+      const partCard = buildInteractiveCard({
+        title: `${this.opts.bot.displayName}（续 ${i + 1}/${chunks.length}）`,
+        template: this.opts.bot.cardTemplate,
+        markdown: chunks[i],
+      });
+      try {
+        await this.opts.client.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: this.opts.chatId,
+            msg_type: 'interactive',
+            content: partCard,
+          },
+        });
+      } catch (err) {
+        log.error('Failed to send continuation card', {
+          bot: this.opts.bot.id,
+          part: i + 1,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return this.messageId;
+  }
+
+  async cancel(reason?: string): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.clearTimer();
+
+    await this.writeChain;
+    if (!this.messageId) return;
+
+    if (!reason) {
+      // Recall card silently (e.g., [PASS] after a tool lookup)
+      try {
+        await this.opts.client.im.v1.message.delete({
+          path: { message_id: this.messageId },
+        });
+      } catch (err) {
+        log.warn('Failed to recall silent card', {
+          bot: this.opts.bot.id,
+          messageId: this.messageId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    // Mark card as interrupted
+    const content = buildInteractiveCard({
+      title: `${this.opts.bot.displayName} · 已中止`,
+      template: 'grey',
+      markdown: this.latestMarkdown
+        ? `${this.latestMarkdown}\n\n---\n_${reason}_`
+        : `_${reason}_`,
+    });
+    try {
+      await this.opts.client.im.v1.message.patch({
+        path: { message_id: this.messageId },
+        data: { content },
+      });
+    } catch (err) {
+      log.warn('Failed to patch cancelled card', {
+        bot: this.opts.bot.id,
+        messageId: this.messageId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private clearTimer(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private enqueuePatch(isFinal: boolean): void {
+    const snapshotText = this.latestMarkdown;
+    const snapshotStatus = this.latestStatus;
+
+    this.writeChain = this.writeChain
+      .then(async () => {
+        if (!this.messageId) return;
+        const rendered = isFinal
+          ? snapshotText
+          : renderFeishuCardMentions(
+              snapshotText,
+              this.opts.allBots,
+              this.opts.bossName,
+              this.opts.bossOpenId,
+            );
+        const safeChunk = splitMarkdownByBytes(rendered, this.opts.maxCardBytes)[0] ?? '';
+        const title = isFinal
+          ? this.opts.bot.displayName
+          : `${this.opts.bot.displayName} · ${snapshotStatus}`;
+        const content = buildInteractiveCard({
+          title,
+          template: this.opts.bot.cardTemplate,
+          markdown: safeChunk || '_正在思考…_',
+        });
+
+        await this.opts.client.im.v1.message.patch({
+          path: { message_id: this.messageId },
+          data: { content },
+        });
+        this.lastFlushedAt = Date.now();
+      })
+      .catch((err) => {
+        log.warn('Card patch failed', {
+          bot: this.opts.bot.id,
+          messageId: this.messageId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }
+}
