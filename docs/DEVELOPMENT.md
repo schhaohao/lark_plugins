@@ -157,6 +157,9 @@ npm run dev:mock       # 零 Token 本地终端模拟多 Agent 群聊
 npm run dev:local      # 本地终端驱动真实 CLI / API（支持 --room <id> 模拟不同群）
 ```
 
+### 文档同步约定
+- **双语 README 同步**：本项目同时维护中文主页 [README.md](../README.md) 与英文主页 [README.en.md](../README.en.md)。后续新增功能、驱动、斜杠指令或里程碑变更时，请务必**同步更新中英文两份 README**，保持内容一致。
+
 ### 测试覆盖要求
 新增功能或修复 Bug 时请同步补充 `test/*.test.ts` 用例：
 - 纯解析逻辑（如 CLI JSONL、SSE 流、提示词与 `@` 匹配）直接写单元测试；

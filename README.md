@@ -1,5 +1,9 @@
 # lark_plugins
 
+<p align="center">
+  <strong>中文</strong> | <a href="./README.en.md">English</a>
+</p>
+
 > **把 Claude Code、OpenAI Codex CLI、Google Antigravity (`agy`)、DeepSeek、Grok、Harness 等任意 N 个 AI Agent 拉进飞书群，打造「1 位老板 + N 位 AI 下属」的多项目研发协作群。**
 
 ![Status](https://img.shields.io/badge/status-Extensible%20N--Agent%20MVP-brightgreen)
