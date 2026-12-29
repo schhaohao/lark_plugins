@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { resolveProjectOrPath } from './config.js';
 import { createLogger } from './logger.js';
 import {
   buildIncrementalPrompt,
@@ -42,14 +42,26 @@ export class FloorController {
     private readonly transport: MessageTransport,
   ) {}
 
-  private getEnabledBotIds(): BotId[] {
-    return this.config.room.defaultOrder.filter((id) => this.config.bots[id]?.enabled);
+  private getAllEnabledBotIds(): BotId[] {
+    return Object.values(this.config.bots)
+      .filter((b) => b.enabled && Boolean(this.adapters[b.id]))
+      .map((b) => b.id);
+  }
+
+  private getDefaultSpeakersForRoom(chatId: string): BotId[] {
+    const preset = this.config.rooms[chatId];
+    const configured =
+      preset?.defaultSpeakers && preset.defaultSpeakers.length > 0
+        ? preset.defaultSpeakers
+        : this.config.room.defaultSpeakers;
+    const valid = configured.filter((id) => this.config.bots[id]?.enabled && Boolean(this.adapters[id]));
+    return valid.length > 0 ? valid : this.getAllEnabledBotIds();
   }
 
   private getPrimaryBotId(): BotId {
     const preferred = this.config.feishu.primaryListener;
     if (this.config.bots[preferred]?.enabled) return preferred;
-    return this.getEnabledBotIds()[0] ?? 'agy';
+    return this.getAllEnabledBotIds()[0] ?? Object.keys(this.config.bots)[0];
   }
 
   private getRuntime(chatId: string): ChatRuntime {
@@ -70,10 +82,11 @@ export class FloorController {
   }
 
   private ensureRoomState(chatId: string) {
+    const preset = this.config.rooms[chatId];
     return this.store.getOrCreateRoomState(chatId, {
-      cwd: this.config.workspace.defaultCwd,
-      mode: this.config.workspace.defaultMode,
-      maxAutoTurns: this.config.room.maxAutoTurns,
+      cwd: preset?.cwd || this.config.workspace.defaultCwd,
+      mode: preset?.mode || this.config.workspace.defaultMode,
+      maxAutoTurns: preset?.maxAutoTurns || this.config.room.maxAutoTurns,
     });
   }
 
@@ -124,7 +137,7 @@ export class FloorController {
     const combinedMentions = dedupeBotIds([
       ...(input.explicitMentions ?? []),
       ...textMentions.bots,
-    ]).filter((id) => this.config.bots[id]?.enabled);
+    ]).filter((id) => this.config.bots[id]?.enabled && Boolean(this.adapters[id]));
 
     // 4. Append Boss message into shared GroupBus transcript
     this.store.appendMessage({
@@ -137,14 +150,16 @@ export class FloorController {
       epochId: nextEpoch,
     });
 
-    // 5. Enqueue speakers: explicit @mentions first, otherwise default sequential order
-    const targets = combinedMentions.length > 0 ? combinedMentions : this.getEnabledBotIds();
+    // 5. Enqueue speakers: explicit @mentions first (can wake bench agents too!), otherwise room defaultSpeakers
+    const targets =
+      combinedMentions.length > 0 ? combinedMentions : this.getDefaultSpeakersForRoom(chatId);
     rt.queue.push(...targets);
 
     log.info('Queued agents for Boss message', {
       chatId,
       epochId: nextEpoch,
       targets,
+      cwd: state.cwd,
       mode: state.mode,
     });
 
@@ -181,7 +196,7 @@ export class FloorController {
     if (lower === '/continue' || text === '继续') {
       const nextEpoch = this.store.bumpEpoch(chatId);
       this.store.updateRoomState(chatId, { paused: false });
-      rt.queue = [...this.getEnabledBotIds()];
+      rt.queue = [...this.getDefaultSpeakersForRoom(chatId)];
       rt.autoTurnCount = 0;
       rt.extraInstructions.clear();
       this.store.appendMessage({
@@ -229,31 +244,82 @@ export class FloorController {
       const desc =
         mode === 'discuss'
           ? '讨论模式（只读代码库，禁止修改文件）'
-          : '执行模式（已授权下属在当前工作目录修改代码与运行命令）';
-      await this.transport.sendNotice(chatId, primaryBot, `已切换为 **${desc}**。`, {
+          : '执行模式（已授权下属在当前项目目录修改代码与运行命令）';
+      await this.transport.sendNotice(chatId, primaryBot, `本群已切换为 **${desc}**。`, {
         replyToMessageId,
         title: '模式已切换',
       });
       return true;
     }
 
-    // Change working directory: /cwd <dir>
+    // Change working directory: /cwd <project-alias | path>
     const cwdMatch = /^\/cwd\s+(.+)$/i.exec(text);
     if (cwdMatch) {
-      const target = path.resolve(state.cwd, cwdMatch[1].trim());
+      const rawArg = cwdMatch[1].trim();
+      const target = resolveProjectOrPath(rawArg, this.config.projects, state.cwd);
       if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
         await this.transport.sendNotice(
           chatId,
           primaryBot,
-          `目录不存在或不是文件夹：\`${target}\``,
+          `目录不存在或不是文件夹：\`${target}\`\n可用 \`/projects\` 查看已配置的项目别名。`,
           { replyToMessageId, title: '切换目录失败' },
         );
         return true;
       }
-      this.store.updateRoomState(chatId, { cwd: target });
-      await this.transport.sendNotice(chatId, primaryBot, `当前群工作目录已切换为：\`${target}\``, {
+
+      // Changing project directory resets this room's agent sessions so CLI sessions bind to the new repo cleanly
+      const nextEpoch = this.store.bumpEpoch(chatId);
+      rt.queue = [];
+      rt.extraInstructions.clear();
+      rt.autoTurnCount = 0;
+      rt.activeAbort?.abort();
+      this.store.updateRoomState(chatId, { cwd: target, paused: false });
+      this.store.clearRoomSessions(chatId);
+      this.store.advanceAllCursorsToLatest(chatId, this.getAllEnabledBotIds());
+
+      const aliasHint = Object.prototype.hasOwnProperty.call(this.config.projects, rawArg)
+        ? `（项目别名 \`${rawArg}\`）`
+        : '';
+      await this.transport.sendNotice(
+        chatId,
+        primaryBot,
+        `本群工作目录已绑定为：\`${target}\`${aliasHint}\n已自动重置本群下属会话（epoch #${nextEpoch}），不影响其他项目群。`,
+        { replyToMessageId, title: '项目工作目录已更新' },
+      );
+      return true;
+    }
+
+    // List project aliases: /projects
+    if (lower === '/projects') {
+      const entries = Object.entries(this.config.projects);
+      const body =
+        entries.length === 0
+          ? `尚未在 \`config.yaml\` 中配置 \`projects\` 别名。\n你可以直接发 \`/cwd /你的项目路径\` 为本群绑定目录。`
+          : [
+              `已配置的快捷项目别名（发 \`/cwd <别名>\` 即可切换本群目录）：`,
+              ...entries.map(([alias, dir]) => `- **\`${alias}\`** → \`${dir}\``),
+              `\n当前群目录：\`${state.cwd}\``,
+            ].join('\n');
+      await this.transport.sendNotice(chatId, primaryBot, body, {
         replyToMessageId,
-        title: '工作目录已更新',
+        title: '项目目录列表',
+      });
+      return true;
+    }
+
+    // List enabled agents & drivers: /agents
+    if (lower === '/agents') {
+      const defaults = new Set(this.getDefaultSpeakersForRoom(chatId));
+      const lines = this.getAllEnabledBotIds().map((id) => {
+        const b = this.config.bots[id];
+        const roleTag = defaults.has(id) ? '主力（免 @ 默认参与）' : '替补（@ 随叫随到）';
+        const modelInfo = b.model ? ` / \`${b.model}\`` : '';
+        const aliasInfo = b.aliases.length > 0 ? `，别名：${b.aliases.map((a) => `\`@${a}\``).join(' ')}` : '';
+        return `- **${b.displayName}** (\`${b.id}\`) · 驱动 \`${b.driver}\`${modelInfo} · ${roleTag}${aliasInfo}`;
+      });
+      await this.transport.sendNotice(chatId, primaryBot, lines.join('\n'), {
+        replyToMessageId,
+        title: `本群已接入 ${lines.length} 位 AI 下属`,
       });
       return true;
     }
@@ -270,7 +336,7 @@ export class FloorController {
         return true;
       }
       this.store.updateRoomState(chatId, { maxAutoTurns: n });
-      await this.transport.sendNotice(chatId, primaryBot, `自主讨论轮数上限已调整为 **${n} 轮**。`, {
+      await this.transport.sendNotice(chatId, primaryBot, `本群自主讨论轮数上限已调整为 **${n} 轮**。`, {
         replyToMessageId,
         title: '参数已更新',
       });
@@ -285,11 +351,11 @@ export class FloorController {
       rt.autoTurnCount = 0;
       rt.activeAbort?.abort();
       this.store.clearRoomSessions(chatId);
-      this.store.advanceAllCursorsToLatest(chatId, this.getEnabledBotIds());
+      this.store.advanceAllCursorsToLatest(chatId, this.getAllEnabledBotIds());
       await this.transport.sendNotice(
         chatId,
         primaryBot,
-        `已重置 3 位下属的会话上下文（epoch #${nextEpoch}），开启全新话题。`,
+        `已重置本群所有下属的会话上下文（epoch #${nextEpoch}），开启全新话题。`,
         { replyToMessageId, title: '会话已重置' },
       );
       return true;
@@ -297,23 +363,27 @@ export class FloorController {
 
     // Status: /status
     if (lower === '/status') {
-      const enabled = this.getEnabledBotIds();
+      const enabled = this.getAllEnabledBotIds();
+      const defaultSpeakers = this.getDefaultSpeakersForRoom(chatId);
+      const presetName = this.config.rooms[chatId]?.name;
       const sessionLines = enabled.map((id) => {
         const sid = this.store.getAgentSession(chatId, id);
         const cursor = this.store.getBotCursor(chatId, id);
         const bot = this.config.bots[id];
-        return `- **${bot.displayName}**：session=\`${sid ? sid.slice(0, 12) + '…' : '未建立'}\`，已读游标=#${cursor}`;
+        return `- **${bot.displayName}** (\`${bot.driver}\`)：session=\`${sid ? sid.slice(0, 14) + '…' : '未建立'}\`，已读游标=#${cursor}`;
       });
       const summary = [
-        `- **模式**：\`${state.mode}\`（${state.mode === 'discuss' ? '只读讨论' : '授权执行'}）`,
+        `- **群 ID**：\`${chatId}\`${presetName ? `（${presetName}）` : ''}`,
         `- **工作目录**：\`${state.cwd}\``,
+        `- **模式**：\`${state.mode}\`（${state.mode === 'discuss' ? '只读讨论' : '授权执行'}）`,
+        `- **默认主力发言顺位**：${defaultSpeakers.map((id) => this.config.bots[id]?.displayName || id).join(' → ')}`,
         `- **自主轮数上限**：${state.maxAutoTurns} 轮（本轮已进行 ${rt.autoTurnCount} 轮）`,
         `- **状态**：${state.paused ? '已暂停' : rt.activeBot ? `正在发言：${rt.activeBot}` : '空闲'}`,
         ...sessionLines,
       ].join('\n');
       await this.transport.sendNotice(chatId, primaryBot, summary, {
         replyToMessageId,
-        title: '当前 4 人群状态',
+        title: '当前项目群状态',
       });
       return true;
     }
@@ -321,17 +391,19 @@ export class FloorController {
     // Help: /help
     if (lower === '/help') {
       const help = [
-        `**4 人研发群快捷指令**`,
-        `- 直接发消息（无需 @）：3 位下属依次有序讨论`,
-        `- \`@Claude\` / \`@Codex\` / \`@AGY\`：只点名指定下属回复`,
+        `**多 Agent 项目群快捷指令**`,
+        `- 直接发消息（无需 @）：本群主力下属依次有序讨论`,
+        `- \`@下属名\`：仅点名指定下属回复（可随时唤醒替补席下属）`,
         `- \`停\` 或 \`/stop\`：立刻中止当前思考并清空讨论队列`,
         `- \`继续\` 或 \`/continue\`：放行下一轮自由讨论`,
         `- \`总结\` 或 \`/summary\`：汇总讨论结论与待拍板事项`,
+        `- \`/cwd <路径或项目别名>\`：为**当前群**绑定独立项目目录（自动重置本群会话）`,
+        `- \`/projects\`：查看快捷项目别名列表`,
+        `- \`/agents\`：查看所有已接入的 AI 下属与驱动类型`,
         `- \`/mode discuss\` | \`/mode work\`：切换只读讨论 / 授权改代码模式`,
-        `- \`/cwd <路径>\`：切换工作目录`,
         `- \`/rounds <1-30>\`：调整自主讨论轮数上限`,
-        `- \`/new\`：重置三方会话开启新话题`,
-        `- \`/status\`：查看当前群状态与会话信息`,
+        `- \`/new\`：重置本群所有下属会话开启新话题`,
+        `- \`/status\`：查看当前群 ID、工作目录、模式与会话状态`,
       ].join('\n');
       await this.transport.sendNotice(chatId, primaryBot, help, {
         replyToMessageId,
@@ -383,7 +455,7 @@ export class FloorController {
 
         const botId = rt.queue.shift()!;
         const bot = this.config.bots[botId];
-        if (!bot?.enabled) continue;
+        if (!bot?.enabled || !this.adapters[botId]) continue;
 
         const cursor = this.store.getBotCursor(chatId, botId);
         const unseen = this.store.getMessagesSince(chatId, cursor, 40);
@@ -469,7 +541,7 @@ export class FloorController {
           this.store.setAgentSession(chatId, botId, event.sessionId);
         } else if (event.type === 'tool_start' && event.toolName) {
           const handle = await ensureStream(`正在调用工具：${event.toolName}`);
-          const preview = accumulated || `_正在查看仓库 / 调用 \`${event.toolName}\`…_`;
+          const preview = accumulated || `_正在查看项目 \`${state.cwd}\` · 调用 \`${event.toolName}\`…_`;
           await handle.update(preview, `工具：${event.toolName}`);
         } else if (event.type === 'delta' && event.text) {
           accumulated += event.text;
@@ -545,9 +617,12 @@ export class FloorController {
     this.store.setBotCursor(chatId, botId, savedMsg.id);
     rt.autoTurnCount += 1;
 
-    // Peer handoff: if this bot explicitly @mentioned colleagues, prioritize them next
+    // Peer handoff: if this bot explicitly @mentioned colleagues (including bench agents), prioritize them next
     const handedOffColleagues = extracted.bots.filter(
-      (targetId) => targetId !== botId && this.config.bots[targetId]?.enabled,
+      (targetId) =>
+        targetId !== botId &&
+        this.config.bots[targetId]?.enabled &&
+        Boolean(this.adapters[targetId]),
     );
     if (handedOffColleagues.length > 0 && rt.autoTurnCount < latestState.maxAutoTurns) {
       const remaining = rt.queue.filter((id) => !handedOffColleagues.includes(id));

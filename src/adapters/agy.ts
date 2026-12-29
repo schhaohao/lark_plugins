@@ -166,9 +166,12 @@ function extractNestedText(obj: unknown): string | undefined {
 }
 
 export class AgyAdapter implements AgentAdapter {
-  public readonly id = 'agy' as const;
+  public readonly id: string;
+  public readonly driver = 'agy-cli' as const;
 
-  constructor(private readonly botConfig: BotConfig) {}
+  constructor(private readonly botConfig: BotConfig) {
+    this.id = botConfig.id;
+  }
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     const args: string[] = [
@@ -200,11 +203,12 @@ export class AgyAdapter implements AgentAdapter {
     const rawLines: string[] = [];
 
     for await (const chunk of spawnJsonlProcess({
-      command: this.botConfig.command,
+      command: this.botConfig.command || 'agy',
       args,
       cwd: params.cwd,
       stdinText: params.prompt,
       signal: params.signal,
+      env: this.botConfig.env,
     })) {
       if (chunk.type === 'json' && chunk.data) {
         const events = parseAgyJsonEvent(chunk.data, state);

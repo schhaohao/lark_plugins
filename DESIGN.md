@@ -173,9 +173,9 @@ flowchart TB
      * 若回复中显式 `@` 了某同事 → 将该同事插队到队首（避免同一人连续自言自语）；
      * 若回复中显式 `@老板` 且包含请示拍板信号 → 可主动提前收敛暂停，等待老板回复。
 
-#### 模块 D：三大 Agent 统一适配层（`AgentAdapter`）
+#### 模块 D：可扩展 N-Agent 驱动注册表（`AdapterRegistry`）
 
-定义统一接口，屏蔽不同 CLI 差异：
+为支持未来任意数量与形态的 Agent（除 Claude Code / Codex / AGY 外，还可接入 **DeepSeek、Grok、Harness、Qwen、Kimi、Ollama、Gemini CLI、Aider** 等），系统将「**群内机器人身份（`agents.<id>`）**」与「**底层驱动（`driver`）**」完全解耦，并通过 `registerDriver(name, factory)` 开放扩展：
 
 ```ts
 export interface AgentTurnEvent {
@@ -186,7 +186,8 @@ export interface AgentTurnEvent {
 }
 
 export interface AgentAdapter {
-  readonly name: 'claude' | 'codex' | 'agy';
+  readonly id: string;
+  readonly driver: DriverType;
   runTurn(params: {
     prompt: string;
     systemPrompt?: string;
@@ -198,24 +199,33 @@ export interface AgentAdapter {
 }
 ```
 
-三个 CLI 在本机实测版本下的适配策略：
+内置 5 大通用驱动：
 
-| Agent | 本机 CLI 启动命令（MVP） | 会话恢复 | `discuss` 只读限制 | Phase 2 低延迟升级方向 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Claude Code** | `claude -p --output-format stream-json --verbose` | `--resume <session_id>` | `--allowedTools "Read,Grep,Glob"`（禁用 Edit/Write/危险 Bash） | 长驻子进程双向 `--input-format stream-json` 或官方 `@anthropic-ai/claude-agent-sdk` |
-| **Codex CLI** | `codex exec --json -C <cwd>` | `codex exec resume <session_id> --json` | `-s read-only` | 常驻 `codex app-server`（JSON-RPC 2.0，原生支持长连接与交互式权限审批） |
-| **Antigravity (`agy`)** | `agy -p --output-format stream-json` | `--resume <conversation_id>` | `--mode plan --sandbox` | 长驻双向 `--input-format stream-json` 或原生 `agy acp`（Agent Client Protocol） |
+| 驱动名 (`driver`) | 适用 Agent | 会话恢复与工作区能力 | 演进方向 |
+| :--- | :--- | :--- | :--- |
+| **`claude-cli`** | Claude Code CLI | `--resume`；`discuss` 下 `--allowedTools "Read,Grep,Glob" --permission-mode plan` | 常驻双向 `--input-format stream-json` / Agent SDK |
+| **`codex-cli`** | OpenAI Codex CLI | `codex exec resume`；`discuss` 下 `-s read-only` | 常驻 `codex app-server`（JSON-RPC 2.0） |
+| **`agy-cli`** | Antigravity (`agy`) | `--resume`；`discuss` 下 `--mode plan --sandbox` | 常驻双向 `stream-json` 或原生 `agy acp` |
+| **`openai-compatible`** | **DeepSeek、Grok (xAI)、Qwen、Kimi、OpenRouter、Ollama / vLLM** | SSE 流式输出 + 兼容 `reasoning_content`；可选挂载**限定在当前群 `cwd` 内的沙箱只读工具**（`list_files` / `read_file` / `grep_search`，阻断路径穿越与符号链接逃逸） | 支持自定义 MCP 工具桥接 |
+| **`custom-cli`** | **Harness、Gemini CLI、Aider 或任意本地脚本** | 支持 `stdin`/`arg` 传参、`{{cwd}}`/`{{mode}}`/`{{session_id}}` 占位符及 JSONL/纯文本流式解析 | 原生 ACP（Agent Client Protocol）通用驱动 |
 
-#### 模块 E：群聊快捷指令设计
+#### 模块 E：多项目群隔离与快捷指令设计
+
+同一套飞书机器人可以同时加入多个不同的项目群（无需重复建应用），所有群聊状态按飞书 `chat_id` 彻底隔离：
+* **静态预设（`projects` + `rooms`）**：在 `config.yaml` 中为常用仓库配置项目短别名（如 `payment: ~/workspace/payment-service`），并可按 `chat_id` 预设各群的固定目录、模式和主力发言阵容（`defaultSpeakers`，其余下属在替补席保留完整记忆，被 `@` 立刻唤醒）；
+* **动态切换（`/cwd` 自动重置本群会话）**：在任意群里发 `/cwd <路径或别名>` 仅修改该群目录，并自动清空该群旧 `agent_sessions`，防止跨目录会话污染，完全不影响其他项目群。
+
 老板可直接在群里发送指令控制团队状态：
 * `停` / `/stop`：立即中止正在进行的讨论或任务，清空发言队列；
 * `继续` / `/continue`：在达到轮数上限后，再放行一轮自由讨论；
+* `总结` / `/summary`：汇总讨论结论与待拍板事项；
 * `/mode discuss` / `/mode work`：在「只读讨论模式」与「授权执行模式」间切换；
-* `/cwd <path>`：切换当前群绑定的本地代码仓库目录；
-* `/worktree on|off`：为 3 个 Agent 自动创建/复用独立 Git Worktree，避免并行写代码冲突；
-* `/new`：清空 3 个 Agent 的持久会话并开启全新话题；
+* `/cwd <路径或项目别名>`：为当前群绑定独立代码仓库目录（自动重置本群会话）；
+* `/projects`：列出所有已配置的项目短别名；
+* `/agents`：查看所有已接入的 AI 下属、驱动类型及主力/替补角色；
+* `/new`：清空当前群所有下属会话并开启全新话题；
 * `/rounds <N>`：动态调整单次最大自主讨论轮数（默认 `5`）；
-* `/status`：查看当前工作目录、模式、各下属会话状态与运行中的任务。
+* `/status` / `/help`：查看当前群 `chat_id`、工作目录、模式、各下属会话状态或指令列表。
 
 ---
 

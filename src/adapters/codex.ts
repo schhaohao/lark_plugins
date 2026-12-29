@@ -99,9 +99,12 @@ function extractCodexItemText(item: Record<string, unknown>): string {
 }
 
 export class CodexAdapter implements AgentAdapter {
-  public readonly id = 'codex' as const;
+  public readonly id: string;
+  public readonly driver = 'codex-cli' as const;
 
-  constructor(private readonly botConfig: BotConfig) {}
+  constructor(private readonly botConfig: BotConfig) {
+    this.id = botConfig.id;
+  }
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     const sandboxMode = params.mode === 'discuss' ? 'read-only' : 'workspace-write';
@@ -140,11 +143,12 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     for await (const chunk of spawnJsonlProcess({
-      command: this.botConfig.command,
+      command: this.botConfig.command || 'codex',
       args,
       cwd: params.cwd,
       stdinText: params.prompt,
       signal: params.signal,
+      env: this.botConfig.env,
     })) {
       if (chunk.type === 'json' && chunk.data) {
         const events = parseCodexJsonEvent(chunk.data, state);

@@ -1,5 +1,5 @@
 import readline from 'node:readline';
-import { createAdapters } from './adapters/index.js';
+import { createAdapters, listRegisteredDrivers } from './adapters/index.js';
 import { loadConfig } from './config.js';
 import { FeishuGateway } from './feishu/gateway.js';
 import { FloorController } from './floor-controller.js';
@@ -13,6 +13,7 @@ function parseCliArgs(argv: string[]) {
   let configPath: string | undefined;
   let localMode = false;
   let mockMode = false;
+  let roomId = 'local-dev-room';
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -22,10 +23,12 @@ function parseCliArgs(argv: string[]) {
       mockMode = true;
     } else if (arg === '--config' && argv[i + 1]) {
       configPath = argv[++i];
+    } else if (arg === '--room' && argv[i + 1]) {
+      roomId = argv[++i];
     }
   }
 
-  return { configPath, localMode, mockMode };
+  return { configPath, localMode, mockMode, roomId };
 }
 
 async function runLocalSimulator(
@@ -33,14 +36,18 @@ async function runLocalSimulator(
   store: HubStore,
   controller: FloorController,
   mockMode: boolean,
+  chatId: string,
 ): Promise<void> {
-  const chatId = 'local-dev-room';
-  console.log('\n==============================================================');
-  console.log(`  Lark Multi-Agent Group Hub — 本地 4 人群模拟器 (${mockMode ? 'MOCK' : 'REAL CLI'})`);
-  console.log(`  群成员: ${config.room.bossName}(你) + Claude + Codex + AGY`);
-  console.log(`  工作目录: ${config.workspace.defaultCwd}`);
-  console.log(`  输入 /help 查看快捷指令，Ctrl+C 退出`);
-  console.log('==============================================================\n');
+  const enabledBots = Object.values(config.bots).filter((b) => b.enabled);
+  const memberList = [config.room.bossName, ...enabledBots.map((b) => `${b.displayName}(${b.driver})`)].join(' + ');
+
+  console.log('\n====================================================================');
+  console.log(`  Lark Multi-Agent Group Hub — 本地多 Agent 群模拟器 (${mockMode ? 'MOCK' : 'REAL'})`);
+  console.log(`  群 ID: ${chatId}`);
+  console.log(`  群成员 (${enabledBots.length + 1} 人): ${memberList}`);
+  console.log(`  默认工作目录: ${config.workspace.defaultCwd}`);
+  console.log(`  支持命令: /cwd <目录或别名>  /projects  /agents  /status  /help`);
+  console.log('====================================================================\n');
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -88,7 +95,7 @@ async function main(): Promise<void> {
   if (cli.localMode) {
     const transport = new LocalTerminalTransport(config);
     const controller = new FloorController(config, store, adapters, transport);
-    await runLocalSimulator(config, store, controller, cli.mockMode);
+    await runLocalSimulator(config, store, controller, cli.mockMode, cli.roomId);
     return;
   }
 
@@ -110,11 +117,14 @@ async function main(): Promise<void> {
   await gateway.start();
   log.info('Lark Multi-Agent Group Hub is online', {
     mode: config.workspace.defaultMode,
-    cwd: config.workspace.defaultCwd,
+    defaultCwd: config.workspace.defaultCwd,
+    projectAliases: Object.keys(config.projects),
+    presetRooms: Object.keys(config.rooms),
     maxAutoTurns: config.room.maxAutoTurns,
-    enabledBots: Object.values(config.bots)
+    registeredDrivers: listRegisteredDrivers(),
+    enabledAgents: Object.values(config.bots)
       .filter((b) => b.enabled)
-      .map((b) => b.id),
+      .map((b) => `${b.id}(${b.driver})`),
   });
 }
 

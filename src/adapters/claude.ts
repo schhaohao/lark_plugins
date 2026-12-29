@@ -84,9 +84,12 @@ export function parseClaudeJsonEvent(
 }
 
 export class ClaudeAdapter implements AgentAdapter {
-  public readonly id = 'claude' as const;
+  public readonly id: string;
+  public readonly driver = 'claude-cli' as const;
 
-  constructor(private readonly botConfig: BotConfig) {}
+  constructor(private readonly botConfig: BotConfig) {
+    this.id = botConfig.id;
+  }
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     const args: string[] = [
@@ -121,11 +124,12 @@ export class ClaudeAdapter implements AgentAdapter {
     let emittedFinal = false;
 
     for await (const chunk of spawnJsonlProcess({
-      command: this.botConfig.command,
+      command: this.botConfig.command || 'claude',
       args,
       cwd: params.cwd,
       stdinText: params.prompt,
       signal: params.signal,
+      env: this.botConfig.env,
     })) {
       if (chunk.type === 'json' && chunk.data) {
         const events = parseClaudeJsonEvent(chunk.data, state);

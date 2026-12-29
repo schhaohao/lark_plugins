@@ -1,13 +1,21 @@
-export type BotId = 'claude' | 'codex' | 'agy';
+export type BotId = string;
 
-export const ALL_BOT_IDS: readonly BotId[] = ['claude', 'codex', 'agy'] as const;
+export type DriverType =
+  | 'claude-cli'
+  | 'codex-cli'
+  | 'agy-cli'
+  | 'openai-compatible'
+  | 'custom-cli'
+  | 'mock'
+  | (string & {});
 
-export type SenderRole = 'boss' | BotId | 'system';
+export type SenderRole = 'boss' | 'system' | BotId;
 
 export type RoomMode = 'discuss' | 'work';
 
 export interface BotConfig {
   id: BotId;
+  driver: DriverType;
   enabled: boolean;
   displayName: string;
   aliases: string[];
@@ -15,10 +23,31 @@ export interface BotConfig {
   appSecret: string;
   openId: string;
   cardTemplate: string;
-  command: string;
-  extraArgs: string[];
   timeoutMs: number;
   persona: string;
+
+  // CLI driver options (claude-cli, codex-cli, agy-cli, custom-cli)
+  command?: string;
+  extraArgs: string[];
+  promptMode: 'stdin' | 'arg';
+  env: Record<string, string>;
+
+  // OpenAI-compatible HTTP API driver options (DeepSeek, Grok, Qwen, Kimi, Ollama, etc.)
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  temperature?: number;
+  maxTokens?: number;
+  enableReadTools: boolean;
+  maxToolSteps: number;
+}
+
+export interface RoomPresetConfig {
+  name?: string;
+  cwd?: string;
+  mode?: RoomMode;
+  maxAutoTurns?: number;
+  defaultSpeakers?: BotId[];
 }
 
 export interface HubConfig {
@@ -26,12 +55,14 @@ export interface HubConfig {
     defaultCwd: string;
     defaultMode: RoomMode;
   };
+  projects: Record<string, string>;
+  rooms: Record<string, RoomPresetConfig>;
   storage: {
     dbPath: string;
   };
   room: {
     maxAutoTurns: number;
-    defaultOrder: BotId[];
+    defaultSpeakers: BotId[];
     bossName: string;
     allowedChatIds: string[];
     bossOpenIds: string[];
@@ -86,6 +117,7 @@ export interface AgentTurnParams {
 
 export interface AgentAdapter {
   readonly id: BotId;
+  readonly driver: DriverType;
   runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent>;
 }
 

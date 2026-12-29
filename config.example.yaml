@@ -1,44 +1,70 @@
-# Lark Multi-Agent Group Hub configuration
-# Copy this file to config.yaml and fill in your credentials (or use .env variables)
+# Lark Multi-Agent Group Hub — Extensible N-Agent & Multi-Project Configuration
+# Copy this file to config.yaml and fill in credentials via .env
 
 workspace:
-  # Default repository / directory the 3 agents operate in
+  # Fallback directory for any new Feishu group before you run `/cwd <project>`
   defaultCwd: "."
-  # Default room mode: "discuss" (read-only analysis & discussion) | "work" (can edit files)
+  # Default mode: "discuss" (read-only analysis & discussion) | "work" (can edit files)
   defaultMode: "discuss"
+
+# Project directory aliases so you can run `/cwd lark` or `/cwd payment` on mobile Feishu
+projects:
+  current: "."
+  # payment: "~/workspace/payment-service"
+  # quant: "~/workspace/quant-bot"
+
+# Optional per-group static presets (keyed by Feishu chat_id; check chat_id via `/status`)
+# The same set of bots can be added to 10+ project groups, each bound to its own repo!
+rooms: {}
+  # oc_xxxx_project_a:
+  #   name: "支付系统研发群"
+  #   cwd: "payment"
+  #   mode: "discuss"
+  #   maxAutoTurns: 5
+  #   defaultSpeakers: ["claude", "codex", "agy"]
+  # oc_yyyy_project_b:
+  #   name: "量化策略群"
+  #   cwd: "quant"
+  #   mode: "work"
+  #   defaultSpeakers: ["claude", "deepseek", "grok"]
 
 storage:
   dbPath: "./data/hub.db"
 
 room:
-  # Maximum autonomous agent turns after a Boss message before pausing for Boss input
+  # Max autonomous agent turns after a Boss message before pausing for Boss input
   maxAutoTurns: 5
-  # Default speaking order when Boss posts without mentioning anyone
-  defaultOrder:
+  # Default speakers when Boss posts without @mentioning anyone.
+  # Other enabled agents sit on the bench with full GroupBus memory and wake up whenever @mentioned!
+  defaultSpeakers:
     - claude
     - codex
     - agy
-  # Name displayed for the Boss in shared group transcript
   bossName: "老板"
-  # Allowed Feishu chat_ids (empty array = allow any group the bots are added to)
+  # Optional allowlist of Feishu chat_ids (empty = allow any group the bots are invited to)
   allowedChatIds: []
-  # Authorized Boss open_ids (supports ${ENV_VAR} expansion)
+  # Authorized Boss open_ids (supports ${ENV_VAR})
   bossOpenIds:
     - "${BOSS_OPEN_IDS}"
 
 feishu:
-  # Domain: "feishu" (China) or "lark" (International)
+  # "feishu" (China) or "lark" (International)
   domain: "feishu"
-  # Which bot has im:message.group_msg permission to hear non-@ messages from Boss.
-  # All bots still listen for @mentions; messages are deduplicated by message_id.
+  # Which bot has `im:message.group_msg` permission to hear Boss messages without @
   primaryListener: "agy"
-  # Streaming card patch throttle interval in milliseconds
   streamThrottleMs: 350
-  # Max UTF-8 bytes per card before rolling over to a continuation reply card
   maxCardBytes: 24000
 
-bots:
+# Define ANY number of AI teammates here!
+# Built-in drivers:
+#   - claude-cli        : Local Claude Code CLI
+#   - codex-cli         : Local OpenAI Codex CLI
+#   - agy-cli           : Local Google Antigravity CLI
+#   - openai-compatible : DeepSeek, Grok (xAI), Qwen, Kimi, OpenRouter, Ollama, vLLM (with optional sandboxed read-only workspace tools!)
+#   - custom-cli        : Any external CLI / Harness / script
+agents:
   claude:
+    driver: "claude-cli"
     enabled: true
     displayName: "Claude"
     aliases: ["claude", "cc", "克劳德"]
@@ -47,7 +73,6 @@ bots:
     openId: "${FEISHU_CLAUDE_OPEN_ID}"
     cardTemplate: "purple"
     command: "claude"
-    # Optional extra args, e.g. ["--model", "sonnet"]
     extraArgs: []
     timeoutMs: 300000
     persona: |
@@ -56,6 +81,7 @@ bots:
       发言风格：直切要害，先给结论和理由，避免泛泛而谈；发现同事方案有架构隐患时直接指出。
 
   codex:
+    driver: "codex-cli"
     enabled: true
     displayName: "Codex"
     aliases: ["codex", "cx"]
@@ -72,6 +98,7 @@ bots:
       发言风格：务实、犀利、重细节；喜欢用具体代码逻辑或反例验证同事的想法。
 
   agy:
+    driver: "agy-cli"
     enabled: true
     displayName: "AGY"
     aliases: ["agy", "antigravity", "gemini"]
@@ -86,3 +113,61 @@ bots:
       你是团队里的【全能研究员 / 统筹与收敛专家 AGY】。
       专长：查证代码库事实与外部方案、整合多方分歧、推动讨论收敛并给老板清晰的可执行选项。
       发言风格：条理清晰、善于总结分歧与拍板建议，不重复前面同事已经说过的内容。
+
+  # --- Example 4: DeepSeek (set enabled: true & add DEEPSEEK_API_KEY + Feishu App to activate) ---
+  deepseek:
+    driver: "openai-compatible"
+    enabled: false
+    displayName: "DeepSeek"
+    aliases: ["ds", "深度求索"]
+    baseUrl: "https://api.deepseek.com/v1"
+    apiKey: "${DEEPSEEK_API_KEY}"
+    model: "deepseek-chat"
+    enableReadTools: true
+    maxToolSteps: 6
+    appId: "${FEISHU_DEEPSEEK_APP_ID}"
+    appSecret: "${FEISHU_DEEPSEEK_APP_SECRET}"
+    openId: "${FEISHU_DEEPSEEK_OPEN_ID}"
+    cardTemplate: "indigo"
+    timeoutMs: 180000
+    persona: |
+      你是团队里的【深度推理与算法架构顾问 DeepSeek】。
+      专长：复杂逻辑推演、系统瓶颈分析、成本与数据结构优化。
+
+  # --- Example 5: Grok via xAI API (set enabled: true & add XAI_API_KEY + Feishu App to activate) ---
+  grok:
+    driver: "openai-compatible"
+    enabled: false
+    displayName: "Grok"
+    aliases: ["xai"]
+    baseUrl: "https://api.x.ai/v1"
+    apiKey: "${XAI_API_KEY}"
+    model: "grok-3"
+    enableReadTools: true
+    maxToolSteps: 6
+    appId: "${FEISHU_GROK_APP_ID}"
+    appSecret: "${FEISHU_GROK_APP_SECRET}"
+    openId: "${FEISHU_GROK_OPEN_ID}"
+    cardTemplate: "red"
+    timeoutMs: 180000
+    persona: |
+      你是团队里的【红队挑战者 / 犀利评审员 Grok】。
+      专长：反共识质疑、挑出过度设计、追问真实用户价值与最简落地路径。
+
+  # --- Example 6: Harness or any external CLI Agent via custom-cli driver ---
+  harness:
+    driver: "custom-cli"
+    enabled: false
+    displayName: "Harness"
+    aliases: ["ci"]
+    command: "harness"
+    extraArgs: ["run", "--cwd", "{{cwd}}", "--mode", "{{mode}}"]
+    promptMode: "stdin"
+    appId: "${FEISHU_HARNESS_APP_ID}"
+    appSecret: "${FEISHU_HARNESS_APP_SECRET}"
+    openId: "${FEISHU_HARNESS_OPEN_ID}"
+    cardTemplate: "orange"
+    timeoutMs: 300000
+    persona: |
+      你是团队里的【自动化验证与工程流水线专家 Harness】。
+      专长：测试覆盖、CI/CD、发布风险评估与回归验证。

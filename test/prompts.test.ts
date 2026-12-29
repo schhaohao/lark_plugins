@@ -11,6 +11,7 @@ import type { BotConfig, BotId, HubConfig, RoomMessage, RoomState } from '../src
 function makeConfig(): HubConfig {
   const mkBot = (id: BotId, displayName: string, aliases: string[]): BotConfig => ({
     id,
+    driver: 'mock',
     enabled: true,
     displayName,
     aliases,
@@ -20,16 +21,22 @@ function makeConfig(): HubConfig {
     cardTemplate: 'blue',
     command: id,
     extraArgs: [],
+    promptMode: 'stdin',
+    env: {},
+    enableReadTools: false,
+    maxToolSteps: 4,
     timeoutMs: 60_000,
     persona: `I am ${displayName}.`,
   });
 
   return {
     workspace: { defaultCwd: '/tmp', defaultMode: 'discuss' },
+    projects: {},
+    rooms: {},
     storage: { dbPath: ':memory:' },
     room: {
       maxAutoTurns: 5,
-      defaultOrder: ['claude', 'codex', 'agy'],
+      defaultSpeakers: ['claude', 'codex', 'agy'],
       bossName: '老板',
       allowedChatIds: [],
       bossOpenIds: ['ou_boss'],

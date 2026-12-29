@@ -1,16 +1,31 @@
 import type { BotId, HubConfig, MessageTransport, TurnStreamHandle } from './types.js';
 
-const ANSI: Record<BotId | 'reset' | 'dim' | 'yellow', string> = {
-  claude: '\x1b[35m', // magenta/purple
+const NAMED_COLORS: Record<string, string> = {
+  claude: '\x1b[35m', // magenta
   codex: '\x1b[34m', // blue
   agy: '\x1b[36m', // cyan
-  yellow: '\x1b[33m',
-  dim: '\x1b[2m',
-  reset: '\x1b[0m',
+  deepseek: '\x1b[32m', // green
+  grok: '\x1b[31m', // red
+  harness: '\x1b[93m', // bright yellow
 };
 
+const PALETTE = ['\x1b[35m', '\x1b[34m', '\x1b[36m', '\x1b[32m', '\x1b[91m', '\x1b[93m', '\x1b[95m'];
+const YELLOW = '\x1b[33m';
+const DIM = '\x1b[2m';
+const RESET = '\x1b[0m';
+
+function colorForBot(botId: BotId): string {
+  const known = NAMED_COLORS[botId.toLowerCase()];
+  if (known) return known;
+  let hash = 0;
+  for (let i = 0; i < botId.length; i++) {
+    hash = (hash * 31 + botId.charCodeAt(i)) >>> 0;
+  }
+  return PALETTE[hash % PALETTE.length];
+}
+
 /**
- * Interactive local terminal transport for testing the 4-person group chat
+ * Interactive local terminal transport for testing N-agent group chats
  * without needing Feishu credentials first (`npm run dev:local` or `npm run dev:mock`).
  */
 export class LocalTerminalTransport implements MessageTransport {
@@ -22,19 +37,20 @@ export class LocalTerminalTransport implements MessageTransport {
     opts?: { replyToMessageId?: string; status?: string },
   ): Promise<TurnStreamHandle> {
     const bot = this.config.bots[botId];
-    const color = ANSI[botId];
+    const displayName = bot?.displayName || botId;
+    const color = colorForBot(botId);
     let lastPrintedLen = 0;
     let headerPrinted = false;
 
     const ensureHeader = () => {
       if (!headerPrinted) {
         headerPrinted = true;
-        process.stdout.write(`\n${color}[${bot.displayName}]${ANSI.reset} `);
+        process.stdout.write(`\n${color}[${displayName}]${RESET} `);
       }
     };
 
     if (opts?.status && opts.status.startsWith('正在调用工具')) {
-      process.stdout.write(`\n${ANSI.dim}[${bot.displayName}] ${opts.status}${ANSI.reset}\n`);
+      process.stdout.write(`\n${DIM}[${displayName}] ${opts.status}${RESET}\n`);
     }
 
     return {
@@ -55,7 +71,7 @@ export class LocalTerminalTransport implements MessageTransport {
       },
       cancel: async (reason?: string) => {
         if (headerPrinted && reason) {
-          process.stdout.write(` ${ANSI.dim}${reason}${ANSI.reset}\n`);
+          process.stdout.write(` ${DIM}${reason}${RESET}\n`);
         }
       },
     };
@@ -68,10 +84,9 @@ export class LocalTerminalTransport implements MessageTransport {
     opts?: { title?: string },
   ): Promise<string | undefined> {
     const bot = this.config.bots[botId];
+    const displayName = bot?.displayName || botId;
     const title = opts?.title ? ` (${opts.title})` : '';
-    process.stdout.write(
-      `\n${ANSI.yellow}[系统/${bot.displayName}${title}]${ANSI.reset} ${text}\n`,
-    );
+    process.stdout.write(`\n${YELLOW}[系统/${displayName}${title}]${RESET} ${text}\n`);
     return `local-notice-${Date.now()}`;
   }
 }

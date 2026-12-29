@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { MockAdapter, type MockResponder } from '../src/adapters/mock.js';
 import { FloorController } from '../src/floor-controller.js';
@@ -47,9 +50,16 @@ class MemoryTransport implements MessageTransport {
   }
 }
 
-function makeTestConfig(maxAutoTurns = 5): HubConfig {
+function makeTestConfig(
+  maxAutoTurns = 5,
+  extra?: Partial<Pick<HubConfig, 'projects' | 'rooms'>> & {
+    extraBots?: BotConfig[];
+    defaultSpeakers?: BotId[];
+  },
+): HubConfig {
   const mkBot = (id: BotId, displayName: string): BotConfig => ({
     id,
+    driver: 'mock',
     enabled: true,
     displayName,
     aliases: [],
@@ -59,16 +69,31 @@ function makeTestConfig(maxAutoTurns = 5): HubConfig {
     cardTemplate: 'blue',
     command: id,
     extraArgs: [],
+    promptMode: 'stdin',
+    env: {},
+    enableReadTools: false,
+    maxToolSteps: 4,
     timeoutMs: 10_000,
     persona: `Role ${displayName}`,
   });
 
+  const bots: Record<BotId, BotConfig> = {
+    claude: mkBot('claude', 'Claude'),
+    codex: mkBot('codex', 'Codex'),
+    agy: mkBot('agy', 'AGY'),
+  };
+  for (const b of extra?.extraBots ?? []) {
+    bots[b.id] = b;
+  }
+
   return {
     workspace: { defaultCwd: process.cwd(), defaultMode: 'discuss' },
+    projects: extra?.projects ?? {},
+    rooms: extra?.rooms ?? {},
     storage: { dbPath: ':memory:' },
     room: {
       maxAutoTurns,
-      defaultOrder: ['claude', 'codex', 'agy'],
+      defaultSpeakers: extra?.defaultSpeakers ?? ['claude', 'codex', 'agy'],
       bossName: '老板',
       allowedChatIds: [],
       bossOpenIds: ['ou_boss'],
@@ -79,20 +104,20 @@ function makeTestConfig(maxAutoTurns = 5): HubConfig {
       streamThrottleMs: 100,
       maxCardBytes: 24000,
     },
-    bots: {
-      claude: mkBot('claude', 'Claude'),
-      codex: mkBot('codex', 'Codex'),
-      agy: mkBot('agy', 'AGY'),
-    },
+    bots,
   };
 }
 
-function makeAdapters(responder: MockResponder, delayMs = 10): Record<BotId, AgentAdapter> {
-  return {
-    claude: new MockAdapter('claude', responder, delayMs),
-    codex: new MockAdapter('codex', responder, delayMs),
-    agy: new MockAdapter('agy', responder, delayMs),
-  };
+function makeAdapters(
+  responder: MockResponder,
+  delayMs = 10,
+  botIds: BotId[] = ['claude', 'codex', 'agy'],
+): Record<BotId, AgentAdapter> {
+  const out: Record<BotId, AgentAdapter> = {};
+  for (const id of botIds) {
+    out[id] = new MockAdapter(id, responder, delayMs);
+  }
+  return out;
 }
 
 test('4-person discussion: bots see each other incrementally and hand off via @mentions', async () => {
@@ -268,6 +293,141 @@ test('slash commands update mode, rounds, and reset sessions cleanly', async () 
   store.setAgentSession('room-cmd', 'claude', 'old-sid');
   await controller.handleBossMessage({ chatId: 'room-cmd', text: '/new' });
   assert.equal(store.getAgentSession('room-cmd', 'claude'), undefined);
+
+  store.close();
+});
+
+test('multi-project room isolation: Group A and Group B use independent cwds, sessions, and /cwd alias resets only that room', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-proj-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-proj-b-'));
+  const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-proj-c-'));
+
+  const seenCwdByCall: Array<{ botId: BotId; cwd: string }> = [];
+  const responder: MockResponder = (botId, params) => {
+    seenCwdByCall.push({ botId, cwd: params.cwd });
+    return `${botId}@${path.basename(params.cwd)}`;
+  };
+
+  try {
+    const config = makeTestConfig(5, {
+      projects: { projA: dirA, projB: dirB, projC: dirC },
+      rooms: {
+        groupA: { name: '项目A群', cwd: dirA, mode: 'discuss', defaultSpeakers: ['claude'] },
+        groupB: { name: '项目B群', cwd: dirB, mode: 'work', defaultSpeakers: ['codex'] },
+      },
+    });
+    const store = new HubStore(':memory:');
+    const transport = new MemoryTransport();
+    const controller = new FloorController(config, store, makeAdapters(responder, 5), transport);
+
+    await Promise.all([
+      controller.handleBossMessage({ chatId: 'groupA', text: '分析项目 A' }),
+      controller.handleBossMessage({ chatId: 'groupB', text: '修改项目 B' }),
+    ]);
+    await Promise.all([controller.waitForIdle('groupA'), controller.waitForIdle('groupB')]);
+
+    assert.equal(store.getRoomState('groupA')?.cwd, dirA);
+    assert.equal(store.getRoomState('groupB')?.cwd, dirB);
+    assert.equal(store.getRoomState('groupB')?.mode, 'work');
+    assert.ok(seenCwdByCall.some((x) => x.botId === 'claude' && x.cwd === dirA));
+    assert.ok(seenCwdByCall.some((x) => x.botId === 'codex' && x.cwd === dirB));
+
+    // Switch groupA to projC via alias -> clears groupA sessions, leaves groupB untouched
+    assert.ok(store.getAgentSession('groupA', 'claude'));
+    assert.ok(store.getAgentSession('groupB', 'codex'));
+
+    await controller.handleBossMessage({ chatId: 'groupA', text: '/cwd projC' });
+    assert.equal(store.getRoomState('groupA')?.cwd, dirC);
+    assert.equal(store.getAgentSession('groupA', 'claude'), undefined);
+    // Group B remains completely isolated
+    assert.equal(store.getRoomState('groupB')?.cwd, dirB);
+    assert.ok(store.getAgentSession('groupB', 'codex'));
+
+    store.close();
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+    fs.rmSync(dirC, { recursive: true, force: true });
+  }
+});
+
+test('N-Agent scalability: 5 bots (with DeepSeek & Grok on bench) wake up on @mention with full group history', async () => {
+  const extraBots: BotConfig[] = [
+    {
+      id: 'deepseek',
+      driver: 'openai-compatible',
+      enabled: true,
+      displayName: 'DeepSeek',
+      aliases: ['ds'],
+      appId: '',
+      appSecret: '',
+      openId: '',
+      cardTemplate: 'indigo',
+      timeoutMs: 10_000,
+      persona: 'DeepSeek',
+      extraArgs: [],
+      promptMode: 'stdin',
+      env: {},
+      enableReadTools: false,
+      maxToolSteps: 4,
+    },
+    {
+      id: 'grok',
+      driver: 'openai-compatible',
+      enabled: true,
+      displayName: 'Grok',
+      aliases: ['xai'],
+      appId: '',
+      appSecret: '',
+      openId: '',
+      cardTemplate: 'red',
+      timeoutMs: 10_000,
+      persona: 'Grok',
+      extraArgs: [],
+      promptMode: 'stdin',
+      env: {},
+      enableReadTools: false,
+      maxToolSteps: 4,
+    },
+  ];
+
+  const grokPrompts: string[] = [];
+  const responder: MockResponder = (botId, params) => {
+    if (botId === 'claude') return 'Claude 先提出方案，@DeepSeek 帮看下算法复杂度';
+    if (botId === 'deepseek') return 'DeepSeek 评估复杂度 O(N log N)，可行。';
+    if (botId === 'grok') {
+      grokPrompts.push(params.prompt);
+      return 'Grok 红队意见：别过度设计。';
+    }
+    return '[PASS]';
+  };
+
+  const config = makeTestConfig(6, {
+    extraBots,
+    defaultSpeakers: ['claude', 'codex', 'agy'],
+  });
+  const store = new HubStore(':memory:');
+  const transport = new MemoryTransport();
+  const adapters = makeAdapters(responder, 5, ['claude', 'codex', 'agy', 'deepseek', 'grok']);
+  const controller = new FloorController(config, store, adapters, transport);
+
+  // Boss speaks without @ -> defaultSpeakers starts with Claude -> Claude @mentions bench bot DeepSeek!
+  await controller.handleBossMessage({ chatId: 'big-room', text: '讨论一个排序调度算法' });
+  await controller.waitForIdle('big-room');
+
+  assert.deepEqual(
+    transport.messages.map((m) => m.botId),
+    ['claude', 'deepseek'],
+  );
+
+  // Later Boss @mentions Grok (bench bot) -> Grok wakes up AND sees everything Claude & DeepSeek said!
+  await controller.handleBossMessage({ chatId: 'big-room', text: '@Grok 你唱个反调' });
+  await controller.waitForIdle('big-room');
+
+  assert.equal(transport.messages.length, 3);
+  assert.equal(transport.messages[2].botId, 'grok');
+  assert.match(grokPrompts[0], /Claude 先提出方案/);
+  assert.match(grokPrompts[0], /DeepSeek 评估复杂度/);
 
   store.close();
 });
