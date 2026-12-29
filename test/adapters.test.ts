@@ -62,26 +62,63 @@ test('parseCodexJsonEvent handles thread.started, tool calls, agent_message, and
   assert.deepEqual(done, [{ type: 'final', text: '发现一个竞态坑' }]);
 });
 
-test('parseAgyJsonEvent handles conversation_id, step_update, and terminal result', () => {
+test('parseAgyJsonEvent handles real agy 1.6+ nested init, step_update, and result payloads', () => {
   const state: AgyParseState = { streamedText: '', emittedFinal: false };
 
-  const init = parseAgyJsonEvent({ type: 'init', conversation_id: 'conv-abc' }, state);
+  const init = parseAgyJsonEvent(
+    { event: 'init', conversation_id: 'conv-abc', init: { cwd: '/repo' } },
+    state,
+  );
   assert.deepEqual(init, [{ type: 'session', sessionId: 'conv-abc' }]);
 
+  const userInput = parseAgyJsonEvent(
+    {
+      event: 'step_update',
+      step_update: { conversation_id: 'conv-abc', step_index: 0, state: 'DONE', step_type: 'user_input' },
+    },
+    state,
+  );
+  assert.deepEqual(userInput, []);
+
   const stepTool = parseAgyJsonEvent(
-    { type: 'step_update', step_type: 'tool_call', tool_name: 'grep_search' },
+    {
+      event: 'step_update',
+      step_update: {
+        conversation_id: 'conv-abc',
+        step_index: 1,
+        state: 'ACTIVE',
+        step_type: 'tool_call',
+        tool_name: 'grep_search',
+      },
+    },
     state,
   );
   assert.deepEqual(stepTool, [{ type: 'tool_start', toolName: 'grep_search' }]);
 
   const stepText = parseAgyJsonEvent(
-    { type: 'step_update', step_type: 'response', delta: '查证完毕，' },
+    {
+      event: 'step_update',
+      step_update: {
+        conversation_id: 'conv-abc',
+        step_index: 2,
+        state: 'ACTIVE',
+        step_type: 'agent_response',
+        text_delta: '查证完毕，',
+      },
+    },
     state,
   );
   assert.deepEqual(stepText, [{ type: 'delta', text: '查证完毕，' }]);
 
   const final = parseAgyJsonEvent(
-    { type: 'result', status: 'SUCCESS', result: '查证完毕，建议采纳方案 B。' },
+    {
+      event: 'result',
+      result: {
+        conversation_id: 'conv-abc',
+        status: 'SUCCESS',
+        response: '查证完毕，建议采纳方案 B。\n',
+      },
+    },
     state,
   );
   assert.deepEqual(final, [{ type: 'final', text: '查证完毕，建议采纳方案 B。' }]);

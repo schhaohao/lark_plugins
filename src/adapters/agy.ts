@@ -13,36 +13,86 @@ export function parseAgyJsonEvent(
 ): AgentTurnEvent[] {
   const events: AgentTurnEvent[] = [];
 
-  // Extract session / conversation identifier from various schema shapes
+  const stepObj = asRecord(obj.step_update) ?? asRecord(obj.step);
+  const resultObj = asRecord(obj.result);
+  const initObj = asRecord(obj.init);
+  const metaObj = asRecord(obj.metadata);
+
+  // Extract conversation/session ID from top-level or nested payloads
   const candidateSessionId =
     asString(obj.conversation_id) ||
     asString(obj.conversationId) ||
     asString(obj.session_id) ||
     asString(obj.sessionId) ||
-    asString((obj.init as Record<string, unknown> | undefined)?.conversation_id) ||
-    asString((obj.metadata as Record<string, unknown> | undefined)?.conversation_id);
+    asString(stepObj?.conversation_id) ||
+    asString(resultObj?.conversation_id) ||
+    asString(initObj?.conversation_id) ||
+    asString(metaObj?.conversation_id);
 
   if (candidateSessionId && candidateSessionId !== state.sessionId) {
     state.sessionId = candidateSessionId;
     events.push({ type: 'session', sessionId: candidateSessionId });
   }
 
-  const type = asString(obj.type) || asString(obj.event) || '';
+  const type = asString(obj.event) || asString(obj.type) || '';
 
-  // Tool call notification
-  if (type === 'tool_use' || type === 'tool_start' || obj.step_type === 'tool_call') {
+  // Antigravity 1.6+ nested step_update event:
+  // {"event":"step_update","step_update":{"conversation_id":"...","step_type":"agent_response","text_delta":"..."}}
+  if (type === 'step_update') {
+    const payload = stepObj ?? obj;
+    const stepType = asString(payload.step_type) || '';
+    const stepState = (asString(payload.state) || '').toUpperCase();
+
+    if (stepType === 'user_input') {
+      return events;
+    }
+
+    if (stepType.includes('tool') || stepType === 'command_execution' || stepType === 'mcp_tool') {
+      if (stepState !== 'DONE') {
+        const toolName =
+          asString(payload.tool_name) ||
+          asString(payload.name) ||
+          asString(asRecord(payload.tool)?.name) ||
+          stepType;
+        events.push({ type: 'tool_start', toolName });
+      }
+      return events;
+    }
+
+    const delta =
+      asString(payload.text_delta) ||
+      asString(payload.delta) ||
+      asString(payload.text) ||
+      asString(payload.content) ||
+      extractNestedText(payload.step);
+
+    if (delta) {
+      // text_delta is strictly incremental (e.g., "AGY_OK" then "\n")
+      if (typeof payload.text_delta === 'string') {
+        state.streamedText += delta;
+        events.push({ type: 'delta', text: delta });
+      } else {
+        pushNonDuplicateText(delta, state, events);
+      }
+    }
+    return events;
+  }
+
+  // Tool call notification (flat format)
+  if (type === 'tool_use' || type === 'tool_start') {
     const toolName =
       asString(obj.tool_name) ||
       asString(obj.name) ||
-      asString((obj.tool as Record<string, unknown> | undefined)?.name) ||
+      asString(asRecord(obj.tool)?.name) ||
       'tool';
     events.push({ type: 'tool_start', toolName });
     return events;
   }
 
-  // Streaming text delta
+  // Streaming text delta (flat format)
   if (type === 'delta' || type === 'content_delta' || type === 'text' || type === 'message') {
     const text =
+      asString(obj.text_delta) ||
       asString(obj.delta) ||
       asString(obj.text) ||
       asString(obj.content) ||
@@ -53,35 +103,13 @@ export function parseAgyJsonEvent(
     return events;
   }
 
-  // Antigravity step_update event
-  if (type === 'step_update') {
-    const stepType = asString(obj.step_type) || '';
-    if (stepType.includes('tool')) {
-      const toolName =
-        asString(obj.tool_name) ||
-        asString((obj.step as Record<string, unknown> | undefined)?.tool_name) ||
-        stepType;
-      events.push({ type: 'tool_start', toolName });
-      return events;
-    }
-    const text =
-      asString(obj.text) ||
-      asString(obj.content) ||
-      asString(obj.delta) ||
-      extractNestedText(obj.step);
-    if (text) {
-      pushNonDuplicateText(text, state, events);
-    }
-    return events;
-  }
-
   // Assistant event (Claude-compatible shape)
   if (type === 'assistant') {
-    const msg = obj.message as Record<string, unknown> | undefined;
+    const msg = asRecord(obj.message);
     if (Array.isArray(msg?.content)) {
       for (const block of msg.content) {
-        if (!block || typeof block !== 'object') continue;
-        const b = block as Record<string, unknown>;
+        const b = asRecord(block);
+        if (!b) continue;
         if (b.type === 'tool_use' && typeof b.name === 'string') {
           events.push({ type: 'tool_start', toolName: b.name });
         } else if (b.type === 'text' && typeof b.text === 'string' && b.text) {
@@ -95,23 +123,36 @@ export function parseAgyJsonEvent(
     return events;
   }
 
-  // Terminal result event
+  // Terminal result event:
+  // {"event":"result","result":{"conversation_id":"...","status":"SUCCESS","response":"AGY_OK\n",...}}
   if (type === 'result' || type === 'done' || type === 'complete') {
-    const status = (asString(obj.status) || '').toUpperCase();
-    const isError = Boolean(obj.is_error) || status === 'ERROR' || status === 'FAILED';
+    const payload = resultObj ?? obj;
+    const status = (asString(payload.status) || asString(obj.status) || '').toUpperCase();
+    const isError =
+      Boolean(payload.is_error) ||
+      Boolean(obj.is_error) ||
+      status === 'ERROR' ||
+      status === 'FAILED';
+
     const text =
-      asString(obj.result) ||
-      asString(obj.response) ||
-      asString(obj.text) ||
-      asString(obj.content) ||
-      extractNestedText(obj.message) ||
+      asString(payload.response) ||
+      asString(payload.result) ||
+      asString(payload.text) ||
+      asString(payload.content) ||
+      extractNestedText(payload.message) ||
       state.streamedText;
 
     if (isError) {
-      events.push({ type: 'error', text: asString(obj.error) || text || 'AGY turn failed.' });
+      const errText =
+        asString(payload.error) ||
+        asString(asRecord(payload.error)?.message) ||
+        asString(obj.error) ||
+        text ||
+        'AGY turn failed.';
+      events.push({ type: 'error', text: errText });
     } else {
       state.emittedFinal = true;
-      events.push({ type: 'final', text });
+      events.push({ type: 'final', text: text.trim() });
     }
     return events;
   }
@@ -119,7 +160,7 @@ export function parseAgyJsonEvent(
   if (type === 'error') {
     const errText =
       asString(obj.error) ||
-      asString((obj.error as Record<string, unknown> | undefined)?.message) ||
+      asString(asRecord(obj.error)?.message) ||
       asString(obj.message) ||
       'AGY error';
     events.push({ type: 'error', text: errText });
@@ -150,14 +191,20 @@ function asString(val: unknown): string | undefined {
   return typeof val === 'string' && val.length > 0 ? val : undefined;
 }
 
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
 function extractNestedText(obj: unknown): string | undefined {
-  if (!obj || typeof obj !== 'object') return undefined;
-  const rec = obj as Record<string, unknown>;
+  const rec = asRecord(obj);
+  if (!rec) return undefined;
   if (typeof rec.text === 'string' && rec.text) return rec.text;
   if (typeof rec.content === 'string' && rec.content) return rec.content;
   if (Array.isArray(rec.content)) {
     const joined = rec.content
-      .map((p) => (p && typeof p === 'object' ? asString((p as Record<string, unknown>).text) : asString(p)))
+      .map((p) => (asRecord(p) ? asString(asRecord(p)?.text) : asString(p)))
       .filter(Boolean)
       .join('');
     return joined || undefined;
@@ -174,11 +221,7 @@ export class AgyAdapter implements AgentAdapter {
   }
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
-    const args: string[] = [
-      '--print',
-      '--output-format',
-      'stream-json',
-    ];
+    const args: string[] = ['--output-format', 'stream-json'];
 
     if (params.sessionId) {
       args.push('--resume', params.sessionId);
@@ -194,6 +237,9 @@ export class AgyAdapter implements AgentAdapter {
       args.push(...this.botConfig.extraArgs);
     }
 
+    // In agy CLI, --print takes the prompt directly as its flag value (--print=<prompt>)
+    args.push(`--print=${params.prompt}`);
+
     const state: AgyParseState = {
       sessionId: params.sessionId,
       streamedText: '',
@@ -206,7 +252,6 @@ export class AgyAdapter implements AgentAdapter {
       command: this.botConfig.command || 'agy',
       args,
       cwd: params.cwd,
-      stdinText: params.prompt,
       signal: params.signal,
       env: this.botConfig.env,
     })) {
@@ -221,7 +266,7 @@ export class AgyAdapter implements AgentAdapter {
         yield { type: 'error', text: chunk.line };
       } else if (chunk.type === 'exit') {
         if (!state.emittedFinal && !params.signal.aborted) {
-          const fallback = state.streamedText || rawLines.join('\n').trim();
+          const fallback = (state.streamedText || rawLines.join('\n')).trim();
           if (fallback) {
             yield { type: 'final', text: fallback };
           }
