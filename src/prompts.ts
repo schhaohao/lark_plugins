@@ -124,7 +124,10 @@ export function isPassResponse(text: string): boolean {
 }
 
 export function mightStillBePassPrefix(text: string): boolean {
-  const cleaned = text.trimStart().replace(/^[`"'*\s]+/, '').toUpperCase();
+  const cleaned = text
+    .trim()
+    .replace(/^[`"'*\s]+|[`"'*\s.。!！]+$/g, '')
+    .toUpperCase();
   if (cleaned.length === 0) return true;
   if (cleaned.length > 10) return false;
   return PASS_TOKEN.startsWith(cleaned) || 'PASS'.startsWith(cleaned);

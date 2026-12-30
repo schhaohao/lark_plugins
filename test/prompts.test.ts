@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { renderFeishuCardMentions } from '../src/feishu/card-streamer.js';
 import {
   buildIncrementalPrompt,
   extractMentions,
@@ -76,13 +77,31 @@ test('isPassResponse recognizes [PASS] variants and ignores real replies', () =>
   assert.equal(isPassResponse('先用令牌桶方案'), false);
 });
 
-test('mightStillBePassPrefix buffers only short PASS prefixes', () => {
+test('mightStillBePassPrefix buffers only short PASS prefixes including trailing newlines', () => {
   assert.equal(mightStillBePassPrefix(''), true);
   assert.equal(mightStillBePassPrefix('['), true);
   assert.equal(mightStillBePassPrefix('[PA'), true);
   assert.equal(mightStillBePassPrefix('[PASS]'), true);
+  assert.equal(mightStillBePassPrefix('[PASS]\n'), true);
+  assert.equal(mightStillBePassPrefix('  `[PASS]`.\n'), true);
   assert.equal(mightStillBePassPrefix('建议用 Redis'), false);
   assert.equal(mightStillBePassPrefix('[注意] 这里有竞态条件'), false);
+});
+
+test('renderFeishuCardMentions highlights bots in a single pass without double-wrapping aliases', () => {
+  const cfg = makeConfig();
+  cfg.bots.agy.aliases = ['agy', '产品'];
+  cfg.bots.codex.aliases = ['codex', '后端'];
+  const out = renderFeishuCardMentions(
+    '请 @AGY 和 @后端 以及 @老板 一起确认',
+    cfg.bots,
+    cfg.room.bossName,
+    'ou_boss_1',
+  );
+  assert.equal(
+    out,
+    "请 **<font color='blue'>@AGY</font>** 和 **<font color='blue'>@Codex</font>** 以及 <at id=ou_boss_1></at> 一起确认",
+  );
 });
 
 test('extractMentions preserves order, supports aliases, and ignores email addresses', () => {

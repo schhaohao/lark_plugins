@@ -9,9 +9,8 @@ function escapeRegExp(str: string): string {
 }
 
 /**
- * Renders @mentions for Feishu Card JSON 2.0:
- * - Bot mentions (@Claude / @Codex / @AGY / aliases) are rendered as styled blue text
- *   because Feishu bot open_ids are app-scoped and cannot be cross-resolved by other apps.
+ * Renders @mentions for Feishu Card JSON 2.0 in a single pass so aliases never double-wrap:
+ * - Bot mentions (@Claude / @Codex / @AGY / aliases) render as styled blue bold text.
  * - Boss mentions (@老板) use native `<at id=...></at>` when a valid user_id / same-app open_id is known.
  */
 export function renderFeishuCardMentions(
@@ -20,27 +19,46 @@ export function renderFeishuCardMentions(
   bossName: string,
   bossAtId?: string,
 ): string {
-  let out = markdown;
+  const tokenToReplacement = new Map<string, string>();
+  const allTokens: string[] = [];
 
   for (const bot of Object.values(bots)) {
     const names = Array.from(
       new Set([bot.displayName, bot.id, ...bot.aliases].map((s) => s.trim()).filter(Boolean)),
     );
+    const replacement = `**<font color='blue'>@${bot.displayName}</font>**`;
     for (const name of names) {
-      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
-      out = out.replace(pattern, `<font color="blue">**@${bot.displayName}**</font>`);
+      const key = name.toLowerCase();
+      if (!tokenToReplacement.has(key)) {
+        tokenToReplacement.set(key, replacement);
+        allTokens.push(name);
+      }
     }
   }
 
   if (bossAtId) {
     const bossNames = Array.from(new Set([bossName, '老板', 'boss'].filter(Boolean)));
     for (const name of bossNames) {
-      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
-      out = out.replace(pattern, `<at id=${bossAtId}></at>`);
+      const key = name.toLowerCase();
+      if (!tokenToReplacement.has(key)) {
+        tokenToReplacement.set(key, `<at id=${bossAtId}></at>`);
+        allTokens.push(name);
+      }
     }
   }
 
-  return out;
+  if (allTokens.length === 0) return markdown;
+
+  // Match longest aliases first in a single non-reentrant regex pass
+  allTokens.sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(
+    `(?<![A-Za-z0-9_])@(${allTokens.map(escapeRegExp).join('|')})(?![A-Za-z0-9_])`,
+    'gi',
+  );
+
+  return markdown.replace(pattern, (full, matchedName: string) => {
+    return tokenToReplacement.get(matchedName.toLowerCase()) ?? full;
+  });
 }
 
 export function splitMarkdownByBytes(markdown: string, maxBytes: number): string[] {
