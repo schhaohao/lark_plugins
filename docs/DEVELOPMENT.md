@@ -49,7 +49,8 @@ sequenceDiagram
 | `src/adapters/index.ts` | 可插拔驱动注册表（`registerDriver` / `createAdapterForBot`） |
 | `src/adapters/runner.ts` | 带 `AbortSignal` 强杀保护的 JSONL/文本子进程行流执行器 |
 | `src/adapters/claude.ts` | `claude-cli` 驱动与 `stream-json` 事件解析器 |
-| `src/adapters/codex.ts` | `codex-cli` 驱动（支持 `exec` / `exec resume` 与 `-i` 图片入参） |
+| `src/adapters/codex.ts` | `codex-cli` 驱动（默认优先走常驻 `codex app-server`，失败自动回退 `codex exec`） |
+| `src/adapters/codex-app-server.ts` | 常驻 `codex app-server --stdio` JSON-RPC 2.0 客户端（`source = 'vscode'` 同步进 Codex 桌面端 + 逐 token 流式 + `turn/interrupt`） |
 | `src/adapters/agy.ts` | `agy-cli` 驱动与 `stream-json` 事件解析器 |
 | `src/adapters/openai-compatible.ts` | OpenAI-compatible SSE 流式驱动（DeepSeek / Grok / Qwen / Ollama，支持 Vision & Function Calling） |
 | `src/adapters/workspace-tools.ts` | 严格限定在当前群 `cwd` 内的沙箱只读工具（`list_files` / `read_file` / `grep_search`） |

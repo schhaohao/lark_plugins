@@ -3,6 +3,8 @@ export type BotId = string;
 export type DriverType =
   | 'claude-cli'
   | 'codex-cli'
+  | 'codex-app-server'
+  | 'codex-exec'
   | 'agy-cli'
   | 'openai-compatible'
   | 'custom-cli'

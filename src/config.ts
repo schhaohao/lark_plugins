@@ -172,7 +172,9 @@ function inferDriver(id: string, raw: z.infer<typeof botConfigSchema>): DriverTy
 
 function defaultCommandForDriver(driver: DriverType): string | undefined {
   if (driver === 'claude-cli') return 'claude';
-  if (driver === 'codex-cli') return 'codex';
+  if (driver === 'codex-cli' || driver === 'codex-app-server' || driver === 'codex-exec') {
+    return 'codex';
+  }
   if (driver === 'agy-cli') return 'agy';
   return undefined;
 }

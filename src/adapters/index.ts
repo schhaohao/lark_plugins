@@ -1,7 +1,8 @@
 import type { AgentAdapter, BotConfig, BotId, DriverType, HubConfig } from '../types.js';
 import { AgyAdapter } from './agy.js';
 import { ClaudeAdapter } from './claude.js';
-import { CodexAdapter } from './codex.js';
+import { CodexAdapter, CodexExecAdapter } from './codex.js';
+import { CodexAppServerAdapter } from './codex-app-server.js';
 import { CustomCliAdapter } from './custom-cli.js';
 import { MockAdapter } from './mock.js';
 import { OpenAICompatibleAdapter } from './openai-compatible.js';
@@ -11,6 +12,8 @@ export type AdapterFactory = (botConfig: BotConfig) => AgentAdapter;
 const driverRegistry = new Map<string, AdapterFactory>([
   ['claude-cli', (cfg) => new ClaudeAdapter(cfg)],
   ['codex-cli', (cfg) => new CodexAdapter(cfg)],
+  ['codex-app-server', (cfg) => new CodexAppServerAdapter(cfg)],
+  ['codex-exec', (cfg) => new CodexExecAdapter(cfg)],
   ['agy-cli', (cfg) => new AgyAdapter(cfg)],
   ['openai-compatible', (cfg) => new OpenAICompatibleAdapter(cfg)],
   ['custom-cli', (cfg) => new CustomCliAdapter(cfg)],

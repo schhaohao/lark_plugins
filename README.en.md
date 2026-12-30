@@ -258,7 +258,8 @@ src/
 ├── adapters/
 │   ├── index.ts                  # Pluggable Driver Registry (5 built-in drivers + registerDriver)
 │   ├── claude.ts                 # `claude-cli` stream-json adapter
-│   ├── codex.ts                  # `codex-cli` exec --json / resume / -i image adapter
+│   ├── codex.ts                  # `codex-cli` adapter (prefers `codex app-server`, auto-falls back to `codex exec`)
+│   ├── codex-app-server.ts       # Persistent `codex app-server` JSON-RPC 2.0 client (Desktop sidebar sync + token streaming)
 │   ├── agy.ts                    # `agy-cli` stream-json adapter (agy 1.6+ nested schema)
 │   ├── openai-compatible.ts      # Universal SSE streaming adapter (DeepSeek / Grok / Qwen / Ollama + Vision)
 │   ├── workspace-tools.ts        # Sandboxed read-only workspace tools (list_files / read_file / grep_search)
@@ -281,8 +282,8 @@ src/
 - [x] Competitive research, Feishu multi-bot verification, and architecture RFC ([DESIGN.md](./DESIGN.md))
 - [x] **Phase 1 (MVP)**: Multi-bot WebSocket hub + `GroupBus` + `FloorController` + streaming cards + local simulator
 - [x] **Phase 1.5 (Extensible Architecture)**: Dynamic N-Agent Driver Registry (`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` with sandboxed read tools / `custom-cli`) + multi-project `projects`/`rooms` isolation + core/bench roster
-- [x] **Phase 2 (Concurrent Engineering & Multi-Channel)**: Git Worktree isolation (`/worktree`) + image/file attachment passthrough + **Full Telegram multi-bot support (`grammY` long polling + throttled streaming + Forum Topics isolation)** + `npm run doctor` (Feishu & Telegram live checks) + bilingual & setup docs
-- [ ] **Phase 3**: Persistent bidirectional streams (`stream-json` / `codex app-server`) for sub-second latency + interactive Feishu approval cards (ACP) + external NPM driver plugin discovery
+- [x] **Phase 2 (Concurrent Engineering & Multi-Channel)**: Git Worktree isolation (`/worktree`) + image/file attachment passthrough + **Full Telegram multi-bot support (`grammY` long polling + throttled streaming + Forum Topics isolation)** + **Persistent `codex app-server` (JSON-RPC 2.0 token streaming + live Codex Desktop sidebar sync)** + per-room `/model` & `/effort` hot-switching + `npm run doctor` (Feishu & Telegram live checks) + bilingual & setup docs
+- [ ] **Phase 3**: Persistent bidirectional streams for Claude / AGY + interactive Feishu approval cards (ACP) + external NPM driver plugin discovery
 
 ## License
 

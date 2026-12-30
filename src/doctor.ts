@@ -154,6 +154,8 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorCheckRe
     if (
       bot.driver === 'claude-cli' ||
       bot.driver === 'codex-cli' ||
+      bot.driver === 'codex-app-server' ||
+      bot.driver === 'codex-exec' ||
       bot.driver === 'agy-cli' ||
       bot.driver === 'custom-cli'
     ) {

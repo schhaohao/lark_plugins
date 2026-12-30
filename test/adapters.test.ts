@@ -3,6 +3,10 @@ import test from 'node:test';
 import { mapAgyEffort, parseAgyJsonEvent, type AgyParseState } from '../src/adapters/agy.js';
 import { mapClaudeEffort, parseClaudeJsonEvent, type ClaudeParseState } from '../src/adapters/claude.js';
 import { mapCodexEffort, parseCodexJsonEvent, type CodexParseState } from '../src/adapters/codex.js';
+import {
+  mapCodexAppServerEffort,
+  translateCodexAppServerNotification,
+} from '../src/adapters/codex-app-server.js';
 import { mapOpenAIEffort } from '../src/adapters/openai-compatible.js';
 
 test('parseClaudeJsonEvent extracts session, deltas, tool_use, and final result without duplication', () => {
@@ -130,8 +134,48 @@ test('effort mappers normalize unified ReasoningEffort safely per backend', () =
   assert.equal(mapClaudeEffort('max'), 'max');
   assert.equal(mapCodexEffort('none'), 'minimal');
   assert.equal(mapCodexEffort('max'), 'xhigh');
+  assert.equal(mapCodexAppServerEffort('none'), 'minimal');
+  assert.equal(mapCodexAppServerEffort('max'), 'xhigh');
   assert.equal(mapAgyEffort('minimal'), 'low');
   assert.equal(mapAgyEffort('none'), 'none');
   assert.equal(mapOpenAIEffort('none'), undefined);
   assert.equal(mapOpenAIEffort('xhigh'), 'high');
+});
+
+test('translateCodexAppServerNotification streams deltas, tool starts, and turn completion', () => {
+  const state = { accumulated: '' };
+
+  const d1 = translateCodexAppServerNotification('item/agentMessage/delta', { delta: 'Hello ' }, state);
+  assert.deepEqual(d1.events, [{ type: 'delta', text: 'Hello ' }]);
+  assert.equal(d1.completed, undefined);
+
+  const tool = translateCodexAppServerNotification(
+    'item/started',
+    { item: { type: 'commandExecution', command: 'npm test' } },
+    state,
+  );
+  assert.deepEqual(tool.events, [{ type: 'tool_start', toolName: 'npm test' }]);
+
+  const comp = translateCodexAppServerNotification(
+    'item/completed',
+    { item: { type: 'agentMessage', text: 'Hello world' } },
+    state,
+  );
+  assert.deepEqual(comp.events, [{ type: 'delta', text: 'world' }]);
+
+  const done = translateCodexAppServerNotification(
+    'turn/completed',
+    { turn: { id: 't1', status: 'completed' } },
+    state,
+  );
+  assert.equal(done.completed, true);
+  assert.deepEqual(done.events, [{ type: 'final', text: 'Hello world' }]);
+
+  const failed = translateCodexAppServerNotification(
+    'turn/completed',
+    { turn: { id: 't2', status: 'failed', error: { message: 'quota hit' } } },
+    { accumulated: '' },
+  );
+  assert.equal(failed.completed, true);
+  assert.deepEqual(failed.events, [{ type: 'error', text: 'quota hit' }]);
 });

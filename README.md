@@ -252,7 +252,8 @@ src/
 ├── adapters/
 │   ├── index.ts                  # 可插拔 Driver Registry（内置 5 驱动 + registerDriver 扩展接口）
 │   ├── claude.ts                 # claude-cli 驱动
-│   ├── codex.ts                  # codex-cli 驱动
+│   ├── codex.ts                  # codex-cli 驱动（默认优先 codex app-server，自动回退 codex exec）
+│   ├── codex-app-server.ts       # 常驻 codex app-server JSON-RPC 2.0 客户端（同步 Codex 桌面端 + 逐 token 流式）
 │   ├── agy.ts                    # agy-cli 驱动
 │   ├── openai-compatible.ts      # openai-compatible 驱动（DeepSeek / Grok / Qwen / Ollama 等 SSE 流式）
 │   ├── workspace-tools.ts        # 限定在当前群 cwd 内的沙箱只读工具（list_files/read_file/grep_search）
@@ -275,8 +276,8 @@ src/
 - [x] 竞品调研、飞书多机器人机制验证与架构设计（见 [DESIGN.md](./DESIGN.md)）
 - [x] **Phase 1 (MVP)**：多机器人 WebSocket 长连接托管 + `GroupBus` + `FloorController` + 节流流式卡片 + 本地模拟器
 - [x] **Phase 1.5（可扩展升级）**：动态 N-Agent 驱动注册表（`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` 含沙箱只读工具 / `custom-cli`）+ 多项目群 `projects`/`rooms` 彻底隔离 + 主力/替补席机制
-- [x] **Phase 2（并发工程化与多平台支持）**：Git Worktree 并发写代码隔离（`/worktree`）+ 图片/文件附件透传 + **Telegram 多机器人完整支持（`grammY` 长轮询 + 流式编辑 + Forum Topics 话题项目隔离）** + `npm run doctor`（含飞书/TG 在线体检）+ 全套中英文与实测文档
-- [ ] **Phase 3**：常驻双向流免冷启动（`stream-json` / `codex app-server`）+ 手机端飞书卡片按钮审批危险命令（ACP / 交互回调）+ 外部 NPM 驱动插件自动发现
+- [x] **Phase 2（并发工程化与多平台支持）**：Git Worktree 并发写代码隔离（`/worktree`）+ 图片/文件附件透传 + **Telegram 多机器人完整支持（`grammY` 长轮询 + 流式编辑 + Forum Topics 话题项目隔离）** + **Codex 常驻 `app-server`（JSON-RPC 2.0 逐 token 流式 + 实时同步至 Codex 桌面端侧边栏）** + `/model` & `/effort` 按群热切换 + `npm run doctor`（含飞书/TG 在线体检）+ 全套中英文与实测文档
+- [ ] **Phase 3**：Claude / AGY 常驻双向流免冷启动 + 手机端飞书卡片按钮审批危险命令（ACP / 交互回调）+ 外部 NPM 驱动插件自动发现
 
 ## License
 

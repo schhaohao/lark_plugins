@@ -1,3 +1,4 @@
+import { createLogger } from '../logger.js';
 import type {
   AgentAdapter,
   AgentTurnEvent,
@@ -5,7 +6,10 @@ import type {
   BotConfig,
   ReasoningEffort,
 } from '../types.js';
+import { CodexAppServerAdapter } from './codex-app-server.js';
 import { spawnJsonlProcess } from './runner.js';
+
+const log = createLogger('codex-adapter');
 
 export function mapCodexEffort(
   effort: ReasoningEffort,
@@ -112,9 +116,9 @@ function extractCodexItemText(item: Record<string, unknown>): string {
   return '';
 }
 
-export class CodexAdapter implements AgentAdapter {
+export class CodexExecAdapter implements AgentAdapter {
   public readonly id: string;
-  public readonly driver = 'codex-cli' as const;
+  public readonly driver = 'codex-exec' as const;
 
   constructor(private readonly botConfig: BotConfig) {
     this.id = botConfig.id;
@@ -198,5 +202,49 @@ export class CodexAdapter implements AgentAdapter {
         }
       }
     }
+  }
+}
+
+/**
+ * Default Codex adapter (`codex-cli`):
+ * Prefers persistent `codex app-server --stdio` so threads appear live in Codex Desktop App
+ * (`source = 'vscode'`) with zero cold-start latency and token streaming,
+ * automatically falling back to `codex exec` if app-server fails to start.
+ */
+export class CodexAdapter implements AgentAdapter {
+  public readonly id: string;
+  public readonly driver = 'codex-cli' as const;
+  private readonly appServer: CodexAppServerAdapter;
+  private readonly execFallback: CodexExecAdapter;
+  private appServerFailed = false;
+
+  constructor(botConfig: BotConfig) {
+    this.id = botConfig.id;
+    this.appServer = new CodexAppServerAdapter(botConfig);
+    this.execFallback = new CodexExecAdapter(botConfig);
+  }
+
+  async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
+    if (!this.appServerFailed) {
+      let yieldedAny = false;
+      try {
+        for await (const ev of this.appServer.runTurn(params)) {
+          yieldedAny = true;
+          yield ev;
+        }
+        return;
+      } catch (err) {
+        if (yieldedAny || params.signal.aborted) {
+          throw err;
+        }
+        this.appServerFailed = true;
+        log.warn('codex app-server unavailable; falling back to codex exec', {
+          botId: this.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    yield* this.execFallback.runTurn(params);
   }
 }
