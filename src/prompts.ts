@@ -2,6 +2,15 @@ import type { BotConfig, BotId, HubConfig, RoomMessage, RoomMode, RoomState } fr
 
 export const PASS_TOKEN = '[PASS]';
 
+function summarizePersonaHeadline(persona: string): string {
+  const firstLine = persona
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!firstLine) return '';
+  return firstLine.replace(/^你是团队里的/, '').replace(/[。.]$/, '').slice(0, 48);
+}
+
 export function buildSystemPrompt(
   bot: BotConfig,
   config: HubConfig,
@@ -12,7 +21,12 @@ export function buildSystemPrompt(
   const colleagueBots = enabledBots.filter((b) => b.id !== bot.id);
   const colleagues =
     colleagueBots.length > 0
-      ? colleagueBots.map((b) => `${b.displayName} (@${b.displayName})`).join('、')
+      ? colleagueBots
+          .map((b) => {
+            const role = summarizePersonaHeadline(b.persona);
+            return role ? `${b.displayName} (@${b.displayName}，${role})` : `${b.displayName} (@${b.displayName})`;
+          })
+          .join('；')
       : '暂无其他同事';
   const mentionExamples = colleagueBots
     .slice(0, 3)
@@ -25,17 +39,17 @@ export function buildSystemPrompt(
       : '当前群模式为【执行模式 (work)】：在老板明确授权的任务范围内，你可以直接修改代码、运行测试并汇报具体改动。';
 
   return [
-    `你正在一个 ${memberCount} 人飞书项目工作群里协同工作。`,
-    `群成员：${config.room.bossName}（老板，拥有最高决策权）、你（${bot.displayName}）、以及同事 ${colleagues}。`,
+    `你正在一个 ${memberCount} 人飞书/Telegram 项目工作群里协同工作，所有群成员（老板和全部同事）的聊天记录对你完全可见，你的发言也会同步给所有同事。`,
+    `群成员：${config.room.bossName}（大老板，拥有最高决策权）；你（${bot.displayName}）；同事：${colleagues}。`,
     ``,
     `## 你的角色定位`,
     bot.persona.trim(),
     ``,
     `## 群聊协作规范（务必遵守）`,
-    `1. 像真实研发同事一样沟通：精炼、直接、有干货，单条回复尽量控制在 100~350 字以内（除非老板明确要求写详细文档或完整代码）。`,
-    `2. 严禁客套和空洞附和：禁止出现“你说的非常有道理”、“我完全同意上面两位”、“很好的观点”等废话，只输出增量观点、具体质疑、查证事实或明确分工。`,
-    `3. 主动点名交接：如果想请某位同事接茬或反驳他，在回复中直接写 @同事名${mentionExamples ? `（如 ${mentionExamples}）` : ''}；如果讨论已收敛需要老板拍板，请写 @${config.room.bossName}。`,
-    `4. 静默协议：如果你觉得前面同事已经把问题说清楚、你没有新的补充，或者当前话题与你无关，请**只输出 ${PASS_TOKEN}**（不要附带任何其他文字），系统会自动保持静默不刷屏。`,
+    `1. 像真实研发团队一样直接对话讨论：精炼、直接、有干货，单条回复尽量控制在 100~350 字以内（除非老板明确要求输出完整 PRD 或详细代码）。`,
+    `2. 严禁客套和空洞附和：禁止出现“你说的非常有道理”、“我完全同意上面两位”、“很好的观点”等废话，只输出增量观点、具体质疑、接口细节、查证事实或明确分工。`,
+    `3. 主动 @ 同事互动对齐：需要某位同事评审、确认接口、补充方案或接手任务时，直接在回复中写 @同事名${mentionExamples ? `（如 ${mentionExamples}）` : ''}，系统会自动通知并唤醒该同事接话；讨论收敛需要老板拍板时，写 @${config.room.bossName}。`,
+    `4. 静默协议：如果你觉得前面同事已经把问题说清楚、你没有新的补充，或者当前话题无需你发言，请**只输出 ${PASS_TOKEN}**（不要附带任何其他文字），系统会自动保持静默不刷屏。`,
     `5. ${modeRule}`,
   ].join('\n');
 }

@@ -35,6 +35,7 @@ interface FeishuMessageEvent {
     sender_type?: string;
     sender_id?: {
       open_id?: string;
+      union_id?: string;
       user_id?: string;
     };
   };
@@ -56,7 +57,11 @@ interface BotConnection {
 
 export class FeishuGateway implements MessageTransport {
   private readonly connections = new Map<BotId, BotConnection>();
-  private readonly lastBossOpenIdByChat = new Map<string, string>();
+  // Cross-app Boss identity learned dynamically once Boss is verified on any bot app
+  private readonly learnedBossIds = new Set<string>();
+  // Prefer tenant-wide user_id for `<at id=...>` across all 3 apps; fallback to per-(chat, bot) open_id
+  private readonly lastBossUserIdByChat = new Map<string, string>();
+  private readonly lastBossOpenIdByChatAndBot = new Map<string, string>();
   private onBossMessage?: (input: BossMessageInput) => Promise<void>;
 
   constructor(
@@ -166,15 +171,9 @@ export class FeishuGateway implements MessageTransport {
       }
 
       const senderOpenId = sender?.sender_id?.open_id || '';
-
-      // Atomic deduplication across all 3 WSClients sharing the same group
-      if (!this.store.markEventProcessed(message.message_id)) {
-        log.debug('Duplicate Feishu message ignored', {
-          messageId: message.message_id,
-          receivedByBotId,
-        });
-        return;
-      }
+      const senderUnionId = sender?.sender_id?.union_id || '';
+      const senderUserId = sender?.sender_id?.user_id || '';
+      const senderCandidateIds = [senderOpenId, senderUnionId, senderUserId].filter(Boolean);
 
       // Optional chat_id allowlist check
       if (
@@ -188,20 +187,44 @@ export class FeishuGateway implements MessageTransport {
         return;
       }
 
-      // Strict Boss open_id whitelist check
-      if (
-        this.config.room.bossOpenIds.length > 0 &&
-        !this.config.room.bossOpenIds.includes(senderOpenId)
-      ) {
-        log.warn('Blocked message from unauthorized sender (add to BOSS_OPEN_IDS if this is you)', {
-          chatId: message.chat_id,
-          senderOpenId,
+      // Strict Boss whitelist check (supports app-scoped open_id as well as cross-app union_id / user_id)
+      if (this.config.room.bossOpenIds.length > 0) {
+        const authorized = senderCandidateIds.some(
+          (id) => this.config.room.bossOpenIds.includes(id) || this.learnedBossIds.has(id),
+        );
+        if (!authorized) {
+          log.warn(
+            'Blocked message from unauthorized sender (tip: use cross-app union_id or user_id in BOSS_OPEN_IDS so all 3 bots recognize you)',
+            {
+              chatId: message.chat_id,
+              receivedByBotId,
+              senderOpenId,
+              senderUnionId,
+              senderUserId,
+            },
+          );
+          return;
+        }
+        // Learn cross-app union_id / user_id so sibling bot apps also recognize Boss immediately
+        for (const id of [senderUnionId, senderUserId].filter(Boolean)) {
+          this.learnedBossIds.add(id);
+        }
+      }
+
+      // Atomic deduplication across all WSClients AFTER authorization check
+      if (!this.store.markEventProcessed(message.message_id)) {
+        log.debug('Duplicate Feishu message ignored', {
+          messageId: message.message_id,
+          receivedByBotId,
         });
         return;
       }
 
+      if (senderUserId) {
+        this.lastBossUserIdByChat.set(message.chat_id, senderUserId);
+      }
       if (senderOpenId) {
-        this.lastBossOpenIdByChat.set(message.chat_id, senderOpenId);
+        this.lastBossOpenIdByChatAndBot.set(`${message.chat_id}:${receivedByBotId}`, senderOpenId);
       }
 
       const { text, explicitMentions, resourceRefs } = this.parseFeishuMessageContent(
@@ -365,6 +388,14 @@ export class FeishuGateway implements MessageTransport {
     return undefined;
   }
 
+  private resolveBossAtId(chatId: string, botId: BotId): string | undefined {
+    // Prefer tenant-wide user_id (valid across all Custom Apps), otherwise same-app open_id
+    return (
+      this.lastBossUserIdByChat.get(chatId) ||
+      this.lastBossOpenIdByChatAndBot.get(`${chatId}:${botId}`)
+    );
+  }
+
   async startTurnStream(
     chatId: string,
     botId: BotId,
@@ -381,7 +412,7 @@ export class FeishuGateway implements MessageTransport {
       bot: conn.bot,
       allBots: this.config.bots,
       bossName: this.config.room.bossName,
-      bossOpenId: this.lastBossOpenIdByChat.get(chatId) || this.config.room.bossOpenIds[0],
+      bossOpenId: this.resolveBossAtId(chatId, botId),
       throttleMs: this.config.feishu.streamThrottleMs,
       maxCardBytes: this.config.feishu.maxCardBytes,
       initialStatus: opts?.status,
@@ -406,7 +437,7 @@ export class FeishuGateway implements MessageTransport {
       text,
       this.config.bots,
       this.config.room.bossName,
-      this.lastBossOpenIdByChat.get(chatId) || this.config.room.bossOpenIds[0],
+      this.resolveBossAtId(chatId, conn.bot.id),
     );
 
     const card = buildInteractiveCard({

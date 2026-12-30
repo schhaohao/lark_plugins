@@ -9,14 +9,16 @@ function escapeRegExp(str: string): string {
 }
 
 /**
- * Replaces @Claude / @Codex / @AGY / @老板 with native Feishu interactive card <at id=open_id></at> tags
- * whenever an open_id is known, giving a native blue highlight in group chat.
+ * Renders @mentions for Feishu Card JSON 2.0:
+ * - Bot mentions (@Claude / @Codex / @AGY / aliases) are rendered as styled blue text
+ *   because Feishu bot open_ids are app-scoped and cannot be cross-resolved by other apps.
+ * - Boss mentions (@老板) use native `<at id=...></at>` when a valid user_id / same-app open_id is known.
  */
 export function renderFeishuCardMentions(
   markdown: string,
   bots: Record<BotId, BotConfig>,
   bossName: string,
-  bossOpenId?: string,
+  bossAtId?: string,
 ): string {
   let out = markdown;
 
@@ -26,16 +28,15 @@ export function renderFeishuCardMentions(
     );
     for (const name of names) {
       const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
-      const replacement = bot.openId ? `<at id=${bot.openId}></at>` : `**@${bot.displayName}**`;
-      out = out.replace(pattern, replacement);
+      out = out.replace(pattern, `<font color="blue">**@${bot.displayName}**</font>`);
     }
   }
 
-  if (bossOpenId) {
+  if (bossAtId) {
     const bossNames = Array.from(new Set([bossName, '老板', 'boss'].filter(Boolean)));
     for (const name of bossNames) {
       const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![A-Za-z0-9_])`, 'gi');
-      out = out.replace(pattern, `<at id=${bossOpenId}></at>`);
+      out = out.replace(pattern, `<at id=${bossAtId}></at>`);
     }
   }
 
@@ -97,12 +98,14 @@ export function buildInteractiveCard(params: {
 
   if (params.footer) {
     elements.push({
-      tag: 'note',
-      elements: [{ tag: 'plain_text', content: params.footer }],
+      tag: 'markdown',
+      content: `<font color="grey">${params.footer}</font>`,
     });
   }
 
+  // Feishu Card JSON 2.0 supports full CommonMark (inline code, fenced code blocks, tables, colored text)
   return JSON.stringify({
+    schema: '2.0',
     config: {
       wide_screen_mode: true,
       update_multi: true,
@@ -114,7 +117,9 @@ export function buildInteractiveCard(params: {
       },
       template: params.template || 'blue',
     },
-    elements,
+    body: {
+      elements,
+    },
   });
 }
 
