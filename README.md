@@ -28,6 +28,113 @@
 
 ---
 
+## 整体架构图
+
+```mermaid
+flowchart TB
+    subgraph IM["IM 群聊层（同一套机器人可加入任意多个项目群）"]
+        Feishu["飞书 / Lark 项目群\n(群 A = 项目 A · 群 B = 项目 B)"]
+        Telegram["Telegram 项目群 / Forum Topics\n(每个群或每个话题 = 独立项目房间)"]
+    end
+
+    subgraph Gateways["多渠道网关层（零公网 IP / 零 Webhook）"]
+        FGW["FeishuGateway\nN 条 WSClient 长连接 + CardKit 流式卡片"]
+        TGW["TelegramGateway\nN 个 grammY 长轮询 + 1s 节流流式编辑"]
+        CT["CompositeTransport\n按 chatId 命名空间自动路由"]
+    end
+
+    subgraph Brain["本地单进程中控大脑（Node.js / TypeScript）"]
+        FC["FloorController 发言权调度器\nepoch_id 老板打断 · @优先队列 · 主力/替补席\n[PASS] 懒建卡静默 · maxAutoTurns 熔断 · /model & /effort"]
+        Bus["GroupBus 共享总线 (SQLite WAL)\nroom_messages 全局流水账 · bot_cursors 独立游标\nagent_sessions 会话映射 · room_state & 模型覆盖"]
+        WT["WorktreeManager\n按 (chat_id, bot_id) 隔离 Git 分支"]
+    end
+
+    subgraph Drivers["可插拔 Agent 驱动注册表 (AdapterRegistry)"]
+        D1["claude-cli\nClaude Code"]
+        D2["codex-cli\nOpenAI Codex"]
+        D3["agy-cli\nAntigravity"]
+        D4["openai-compatible\nDeepSeek / Grok / Qwen / Ollama\n+ 沙箱只读看代码工具"]
+        D5["custom-cli\nHarness / Gemini CLI / 脚本"]
+    end
+
+    subgraph Repos["本地代码仓库（按群严格隔离）"]
+        RepoA["项目 A 仓库\n(.lark-worktrees/群A/bot)"]
+        RepoB["项目 B 仓库\n(.lark-worktrees/群B/bot)"]
+    end
+
+    Feishu <--> FGW
+    Telegram <--> TGW
+    FGW <--> CT
+    TGW <--> CT
+    CT <--> FC
+    FC <--> Bus
+    FC <--> WT
+    FC <--> Drivers
+    Drivers <--> Repos
+```
+
+---
+
+## Agent 之间如何通信 & 上下文如何流转？
+
+### 1. 绕过平台限制：外部各发各的，内部共用同一个 `GroupBus`
+
+飞书和 Telegram 都在平台层**禁止机器人 A 的消息触发机器人 B 的事件回调**（防死循环）。
+本项目的核心解法是：**把 N 个机器人托管在同一个本地 Hub 进程里**——
+- 老板发言 → 主监听器接收并去重 → 写入本地 SQLite **`GroupBus`（`room_messages`）**；
+- 轮到某个 Agent 发言 → 它把结果通过**自己的机器人身份**发到群里（并带上原生蓝色 `@同事` 高亮），同时 Hub 立刻把这条回复写入本地 `GroupBus`；
+- Hub 识别到回复里的 `@同事` 后，**直接在本地调度队列里唤醒下一位同事**，完全不依赖飞书/Telegram 转发事件。
+
+```mermaid
+sequenceDiagram
+    participant Boss as 老板 (飞书 / TG 群)
+    participant Bus as 本地 GroupBus (SQLite)
+    participant FC as FloorController
+    participant C as Claude (Session C)
+    participant X as Codex (Session X)
+    participant A as AGY (Session A)
+
+    Boss->>Bus: #1 "帮我设计限流方案，你们先讨论" (epoch=1)
+    Bus->>FC: 写入 #1，按 defaultSpeakers 依次入队 [Claude, Codex, AGY]
+
+    FC->>C: 仅喂游标后新增消息 [#1] (resume Session C)
+    C-->>Boss: 以 Claude 机器人流式发消息：#2 "建议滑动窗口… @Codex 看并发"
+    C->>Bus: 写入 #2，Claude 游标推进至 #2；解析 @Codex 优先接棒
+
+    FC->>X: 仅喂游标后新增消息 [#1, #2] (resume Session X)
+    X-->>Boss: 以 Codex 机器人流式发消息：#3 "ZSET 内存大，改 Lua 令牌桶 @AGY"
+    X->>Bus: 写入 #3，Codex 游标推进至 #3；解析 @AGY 接棒
+
+    FC->>A: 仅喂游标后新增消息 [#1, #2, #3] (resume Session A)
+    A-->>Boss: 以 AGY 机器人流式发消息：#4 "仓库已有 ioredis，收敛方案如下 @老板"
+    A->>Bus: 写入 #4，AGY 游标推进至 #4；未 @ 同事，讨论自然收敛
+```
+
+### 2. 双层上下文模型（既全局可见，又极省 Token）
+
+每个 Agent 在每个项目群里同时拥有**两层上下文**：
+
+1. **私有长期记忆（`agent_sessions (chat_id, bot_id)`）**：
+   - Claude / Codex / AGY 各自保留自己的原生持久会话（`--resume`），OpenAI-compatible 保留会话消息历史；
+   - 某个 Agent 刚才读过哪些代码文件、跑过什么分析、得出什么推理，都会留在它自己的 Session 里，下一轮不用重头读仓库。
+2. **共享增量群聊视野（`bot_cursors (chat_id, bot_id)` + `room_messages`）**：
+   - Hub 为每个 Agent 记录一个 `last_seen_msg_id` 已读游标；
+   - 每次轮到某 Agent 发言时，Hub 只查询 `id > last_seen_msg_id` 的**增量新消息**，拼成紧凑的 `[群聊新增消息]` 块投喂给它：
+     ```text
+     [群状态提醒] 当前模式: 讨论模式(只读) | 工作目录: /workspace/payment
+     [群聊新增消息]
+     [老板]: 这个限流方案你们先讨论一下
+     [Claude]: 我建议 Redis 滑动窗口… @Codex 你看并发怎么处理？
+     ```
+   - 这样既保证了**全员互相看见（包括替补席上平时不发言的 DeepSeek / Grok，一旦被 `@` 立刻能看到前面完整的群聊增量）**，又避免每轮把整段历史重复塞给模型浪费额度。
+
+### 3. 上下文隔离与重置边界
+- **跨群彻底隔离**：群 A（项目 A）和群 B（项目 B）的 `room_messages`、`bot_cursors`、`agent_sessions`、`cwd`、`mode`、`/model` 覆盖全部按 `chat_id` 独立存储，绝不串台；
+- **老板插话打断**：老板发新消息时立即递增 `epoch_id` 并强杀过时子进程，丢弃过期输出，不污染 `GroupBus`；
+- **自动/手动重置**：发 `/cwd <新项目>`、`/worktree on|off` 或 `/new` 时，自动清理当前群的 `agent_sessions` 开启干净上下文（不影响其他群）。
+
+---
+
 ## 核心亮点
 
 - **无限扩展的 N-Agent 驱动注册表（Driver Registry）**：
@@ -122,7 +229,9 @@ npm run dev             # 启动长连接服务
 | `总结` / `/summary` | 让主下属汇总结论、分歧与待拍板事项 |
 | `/cwd <路径或别名>` | 为**当前群**绑定独立项目工作目录（自动重置本群会话，不影响其他群） |
 | `/projects` | 查看所有已配置的项目短别名 |
-| `/agents` | 查看当前已接入的全部 AI 下属、驱动类型与主力/替补角色 |
+| `/agents` | 查看当前已接入的全部 AI 下属、驱动、模型与思考强度 |
+| `/model [下属 模型 [思考等级] \| reset]` | 查看或热切换本群某下属的模型与思考强度（按群持久化） |
+| `/effort [下属\|all 等级\|default]` | 快速调整单个或全员下属的思考强度（如 `/effort all high`、`/effort all low`） |
 | `/mode discuss` \| `/mode work` | 切换「只读讨论模式」与「授权改代码模式」 |
 | `/worktree on\|off\|status\|clean` | 开启/关闭/查看/清理多 Agent 并发改代码 Git Worktree 隔离 |
 | `/rounds <1-30>` | 动态调整自主讨论轮数上限（默认 5 轮） |

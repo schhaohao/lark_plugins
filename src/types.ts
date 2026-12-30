@@ -13,6 +13,23 @@ export type SenderRole = 'boss' | 'system' | BotId;
 
 export type RoomMode = 'discuss' | 'work';
 
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export interface RoomAgentOverride {
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
 export interface BotConfig {
   id: BotId;
   driver: DriverType;
@@ -39,10 +56,13 @@ export interface BotConfig {
   promptMode: 'stdin' | 'arg';
   env: Record<string, string>;
 
+  // Model & reasoning effort (supported across Claude / Codex / AGY / OpenAI-compatible / Custom CLI)
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+
   // OpenAI-compatible HTTP API driver options (DeepSeek, Grok, Qwen, Kimi, Ollama, etc.)
   baseUrl?: string;
   apiKey?: string;
-  model?: string;
   temperature?: number;
   maxTokens?: number;
   enableReadTools: boolean;
@@ -139,6 +159,8 @@ export interface AgentTurnParams {
   sessionId?: string;
   cwd: string;
   mode: RoomMode;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   attachments?: Attachment[];
   signal: AbortSignal;
 }

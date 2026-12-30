@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseAgyJsonEvent, type AgyParseState } from '../src/adapters/agy.js';
-import { parseClaudeJsonEvent, type ClaudeParseState } from '../src/adapters/claude.js';
-import { parseCodexJsonEvent, type CodexParseState } from '../src/adapters/codex.js';
+import { mapAgyEffort, parseAgyJsonEvent, type AgyParseState } from '../src/adapters/agy.js';
+import { mapClaudeEffort, parseClaudeJsonEvent, type ClaudeParseState } from '../src/adapters/claude.js';
+import { mapCodexEffort, parseCodexJsonEvent, type CodexParseState } from '../src/adapters/codex.js';
+import { mapOpenAIEffort } from '../src/adapters/openai-compatible.js';
 
 test('parseClaudeJsonEvent extracts session, deltas, tool_use, and final result without duplication', () => {
   const state: ClaudeParseState = { streamedText: '' };
@@ -122,4 +123,15 @@ test('parseAgyJsonEvent handles real agy 1.6+ nested init, step_update, and resu
     state,
   );
   assert.deepEqual(final, [{ type: 'final', text: '查证完毕，建议采纳方案 B。' }]);
+});
+
+test('effort mappers normalize unified ReasoningEffort safely per backend', () => {
+  assert.equal(mapClaudeEffort('none'), 'low');
+  assert.equal(mapClaudeEffort('max'), 'max');
+  assert.equal(mapCodexEffort('none'), 'minimal');
+  assert.equal(mapCodexEffort('max'), 'xhigh');
+  assert.equal(mapAgyEffort('minimal'), 'low');
+  assert.equal(mapAgyEffort('none'), 'none');
+  assert.equal(mapOpenAIEffort('none'), undefined);
+  assert.equal(mapOpenAIEffort('xhigh'), 'high');
 });

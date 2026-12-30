@@ -1,7 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, Attachment, BotConfig } from '../types.js';
+import type {
+  AgentAdapter,
+  AgentTurnEvent,
+  AgentTurnParams,
+  Attachment,
+  BotConfig,
+  ReasoningEffort,
+} from '../types.js';
 import { executeReadonlyTool, READONLY_TOOL_DEFINITIONS } from './workspace-tools.js';
+
+export function mapOpenAIEffort(effort: ReasoningEffort): 'low' | 'medium' | 'high' | undefined {
+  if (effort === 'none') return undefined;
+  if (effort === 'minimal' || effort === 'low') return 'low';
+  if (effort === 'medium') return 'medium';
+  return 'high';
+}
 
 type ContentPart =
   | { type: 'text'; text: string }
@@ -67,7 +81,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
   }
 
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
-    if (!this.botConfig.baseUrl || !this.botConfig.model) {
+    const effectiveModel = params.model ?? this.botConfig.model;
+    if (!this.botConfig.baseUrl || !effectiveModel) {
       yield {
         type: 'error',
         text: `Agent "${this.id}" (openai-compatible) requires baseUrl and model in config.yaml.`,
@@ -99,6 +114,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     const endpoint = `${this.botConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const maxSteps = this.botConfig.enableReadTools ? this.botConfig.maxToolSteps : 1;
     let toolsEnabled = this.botConfig.enableReadTools;
+    const rawEffort = params.reasoningEffort ?? this.botConfig.reasoningEffort;
+    let mappedEffort = rawEffort ? mapOpenAIEffort(rawEffort) : undefined;
 
     let finalAnswer = '';
 
@@ -106,10 +123,11 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       if (params.signal.aborted) return;
 
       const body: Record<string, unknown> = {
-        model: this.botConfig.model,
+        model: effectiveModel,
         messages: history,
         stream: true,
       };
+      if (mappedEffort) body.reasoning_effort = mappedEffort;
       if (this.botConfig.temperature !== undefined) body.temperature = this.botConfig.temperature;
       if (this.botConfig.maxTokens !== undefined) body.max_tokens = this.botConfig.maxTokens;
       if (toolsEnabled) {
@@ -143,6 +161,12 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
 
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => '');
+        // Graceful fallback if provider rejects reasoning_effort (e.g. DeepSeek Chat / Ollama)
+        if (mappedEffort && resp.status === 400 && /reasoning_effort/i.test(errBody)) {
+          mappedEffort = undefined;
+          step -= 1;
+          continue;
+        }
         // Graceful fallback if model/endpoint does not support function calling tools (e.g. deepseek-reasoner)
         if (toolsEnabled && resp.status === 400 && /tool|function/i.test(errBody)) {
           toolsEnabled = false;

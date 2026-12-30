@@ -28,6 +28,113 @@ Better yet, **the same set of Feishu bots can join as many project groups as you
 
 ---
 
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph IM["IM Group Chats (Same Bots Serve Unlimited Project Rooms)"]
+        Feishu["Feishu / Lark Project Groups\n(Group A = Repo A · Group B = Repo B)"]
+        Telegram["Telegram Groups / Forum Topics\n(Each Group or Topic = Isolated Project Room)"]
+    end
+
+    subgraph Gateways["Multi-Channel Gateway Layer (Zero Public IP / Zero Webhook)"]
+        FGW["FeishuGateway\nN WSClient Connections + Streaming Cards"]
+        TGW["TelegramGateway\nN grammY Long Pollers + 1s Throttled Edits"]
+        CT["CompositeTransport\nRoutes by Namespaced chatId"]
+    end
+
+    subgraph Brain["Local Single-Process Hub Brain (Node.js / TypeScript)"]
+        FC["FloorController (Turn Scheduler)\nepoch_id Boss Preemption · @Priority · Core/Bench\nLazy [PASS] Silence · maxAutoTurns · /model & /effort"]
+        Bus["GroupBus (SQLite WAL)\nroom_messages Transcript · bot_cursors\nagent_sessions · room_state & Model Overrides"]
+        WT["WorktreeManager\nPer-(chat_id, bot_id) Git Branch Isolation"]
+    end
+
+    subgraph Drivers["Pluggable Driver Registry (AdapterRegistry)"]
+        D1["claude-cli\nClaude Code"]
+        D2["codex-cli\nOpenAI Codex"]
+        D3["agy-cli\nAntigravity"]
+        D4["openai-compatible\nDeepSeek / Grok / Qwen / Ollama\n+ Sandboxed Read-Only Tools"]
+        D5["custom-cli\nHarness / Gemini CLI / Scripts"]
+    end
+
+    subgraph Repos["Local Workspaces (Strictly Isolated per Room)"]
+        RepoA["Project A Repo\n(.lark-worktrees/roomA/bot)"]
+        RepoB["Project B Repo\n(.lark-worktrees/roomB/bot)"]
+    end
+
+    Feishu <--> FGW
+    Telegram <--> TGW
+    FGW <--> CT
+    TGW <--> CT
+    CT <--> FC
+    FC <--> Bus
+    FC <--> WT
+    FC <--> Drivers
+    Drivers <--> Repos
+```
+
+---
+
+## How Agents Communicate & How Context Works
+
+### 1. Bypassing Platform Walls: Independent Bots Outside, Shared `GroupBus` Inside
+
+Both Feishu and Telegram deliberately **block Bot A's messages from triggering Bot B's webhooks/events** (to prevent infinite loops).
+Our core architecture solves this cleanly by hosting all N bots inside **one local Hub process**:
+- Boss posts in the group → the primary listener ingests & deduplicates the message → appends it to local SQLite **`GroupBus` (`room_messages`)**;
+- When Agent A replies, it posts to the chat using **its own bot identity** (with native blue `@colleague` highlights), while the Hub immediately records the reply into `GroupBus`;
+- If the reply mentions `@Colleague`, the Hub **hands off the floor directly in local memory** to wake the next agent — zero reliance on Feishu/Telegram bot-to-bot event forwarding.
+
+```mermaid
+sequenceDiagram
+    participant Boss as Boss (Feishu / TG Group)
+    participant Bus as Local GroupBus (SQLite)
+    participant FC as FloorController
+    participant C as Claude (Session C)
+    participant X as Codex (Session X)
+    participant A as AGY (Session A)
+
+    Boss->>Bus: #1 "Design a rate limiter and debate trade-offs" (epoch=1)
+    Bus->>FC: Store #1, enqueue defaultSpeakers [Claude, Codex, AGY]
+
+    FC->>C: Feed unseen delta [#1] (resume Session C)
+    C-->>Boss: Stream as Claude bot: #2 "Use sliding window… @Codex concurrency?"
+    C->>Bus: Store #2, advance Claude cursor to #2; prioritize @Codex
+
+    FC->>X: Feed unseen delta [#1, #2] (resume Session X)
+    X-->>Boss: Stream as Codex bot: #3 "ZSET is heavy, use Lua token bucket @AGY"
+    X->>Bus: Store #3, advance Codex cursor to #3; prioritize @AGY
+
+    FC->>A: Feed unseen delta [#1, #2, #3] (resume Session A)
+    A-->>Boss: Stream as AGY bot: #4 "Repo already uses ioredis; summary @Boss"
+    A->>Bus: Store #4, advance AGY cursor to #4; no colleague @ -> converge
+```
+
+### 2. Two-Layer Context Model (Full Group Awareness + Minimal Token Cost)
+
+Each agent in each project room maintains **two complementary layers of context**:
+
+1. **Private Persistent Session (`agent_sessions (chat_id, bot_id)`)**:
+   - Claude / Codex / AGY each preserve their native persistent CLI session (`--resume`), and `openai-compatible` maintains its conversation thread;
+   - Every file an agent already read, every codebase check it performed, stays inside its own session without re-reading the repo on every turn.
+2. **Shared Incremental Group Feed (`bot_cursors (chat_id, bot_id)` + `room_messages`)**:
+   - The Hub tracks each agent's `last_seen_msg_id` cursor;
+   - Whenever an agent is scheduled to speak, the Hub queries only `id > last_seen_msg_id` and injects just the **unseen incremental messages** with speaker labels:
+     ```text
+     [Room Status] Mode: discuss (read-only) | CWD: /workspace/payment
+     [New Group Messages]
+     [Boss]: Design a rate limiter and debate trade-offs
+     [Claude]: Use sliding window… @Codex concurrency?
+     ```
+   - Every teammate (including bench agents like DeepSeek or Grok that stay silent until `@` mentioned) gets full visibility into prior group discussion without wasting tokens re-sending the entire history.
+
+### 3. Isolation & Reset Boundaries
+- **Strict per-room isolation**: Group A (Project A) and Group B (Project B) keep completely separate `room_messages`, `bot_cursors`, `agent_sessions`, `cwd`, `mode`, and `/model` / `/effort` overrides keyed by `chat_id`;
+- **Instant Boss preemption**: Any new Boss message increments `epoch_id`, aborts in-flight child processes, and discards stale outputs so they never pollute `GroupBus`;
+- **Clean session resets**: Running `/cwd <project>`, `/worktree on|off`, or `/new` automatically clears `agent_sessions` for **that room only**, binding fresh sessions cleanly to the target directory.
+
+---
+
 ## Key Highlights
 
 - **Extensible N-Agent Driver Registry**:
@@ -126,7 +233,9 @@ npm run dev             # Start the multi-bot WebSocket hub
 | `总结` / `/summary` | Ask the primary teammate to summarize agreements, open debates, and next steps |
 | `/cwd <path \| alias>` | Bind **this group** to an isolated project directory (auto-resets this room's sessions) |
 | `/projects` | List configured project directory aliases |
-| `/agents` | List all enabled AI teammates, their drivers, and core/bench roles |
+| `/agents` | List all enabled AI teammates, drivers, models, and reasoning effort levels |
+| `/model [agent model [effort] \| reset]` | View or hot-switch an agent's model & reasoning effort for **this room** |
+| `/effort [agent\|all level\|default]` | Adjust reasoning effort for one agent or all teammates (e.g. `/effort all high`) |
 | `/mode discuss` \| `/mode work` | Switch between read-only discussion and authorized code-editing mode |
 | `/worktree on\|off\|status\|clean` | Toggle, inspect, or clean per-agent Git Worktree branch isolation |
 | `/rounds <1-30>` | Dynamically adjust max autonomous turns per Boss prompt (default `5`) |

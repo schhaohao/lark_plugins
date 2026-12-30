@@ -447,3 +447,61 @@ test('N-Agent scalability: 5 bots (with DeepSeek & Grok on bench) wake up on @me
 
   store.close();
 });
+
+test('/model and /effort hot-switch model and reasoning effort per room without leaking across rooms', async () => {
+  const observed: Array<{ chatIdHint: string; botId: BotId; model?: string; effort?: string }> = [];
+  const responder: MockResponder = (botId, params) => {
+    observed.push({
+      chatIdHint: params.prompt.includes('ROOM_A') ? 'A' : 'B',
+      botId,
+      model: params.model,
+      effort: params.reasoningEffort,
+    });
+    return 'ok';
+  };
+
+  const config = makeTestConfig(5);
+  config.bots.claude.model = 'sonnet';
+  config.bots.claude.reasoningEffort = 'low';
+
+  const store = new HubStore(':memory:');
+  const transport = new MemoryTransport();
+  const controller = new FloorController(config, store, makeAdapters(responder, 5), transport);
+
+  // Override Claude's model + all agents' effort in roomA only
+  await controller.handleBossMessage({ chatId: 'roomA', text: '/model claude opus high' });
+  await controller.handleBossMessage({ chatId: 'roomA', text: '/effort codex xhigh' });
+
+  await controller.handleBossMessage({
+    chatId: 'roomA',
+    text: '@Claude @Codex ROOM_A check',
+    explicitMentions: ['claude', 'codex'],
+  });
+  await controller.handleBossMessage({
+    chatId: 'roomB',
+    text: '@Claude ROOM_B check',
+    explicitMentions: ['claude'],
+  });
+  await Promise.all([controller.waitForIdle('roomA'), controller.waitForIdle('roomB')]);
+
+  const roomAClaude = observed.find((o) => o.chatIdHint === 'A' && o.botId === 'claude');
+  const roomACodex = observed.find((o) => o.chatIdHint === 'A' && o.botId === 'codex');
+  const roomBClaude = observed.find((o) => o.chatIdHint === 'B' && o.botId === 'claude');
+
+  assert.equal(roomAClaude?.model, 'opus');
+  assert.equal(roomAClaude?.effort, 'high');
+  assert.equal(roomACodex?.effort, 'xhigh');
+  // roomB remains on config defaults
+  assert.equal(roomBClaude?.model, 'sonnet');
+  assert.equal(roomBClaude?.effort, 'low');
+
+  // /effort all low & /model reset
+  await controller.handleBossMessage({ chatId: 'roomA', text: '/effort all low' });
+  assert.equal(store.getAgentOverride('roomA', 'claude').reasoningEffort, 'low');
+  assert.equal(store.getAgentOverride('roomA', 'codex').reasoningEffort, 'low');
+
+  await controller.handleBossMessage({ chatId: 'roomA', text: '/model reset' });
+  assert.deepEqual(store.getAgentOverride('roomA', 'claude'), {});
+
+  store.close();
+});

@@ -1,5 +1,16 @@
-import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, BotConfig } from '../types.js';
+import type {
+  AgentAdapter,
+  AgentTurnEvent,
+  AgentTurnParams,
+  BotConfig,
+  ReasoningEffort,
+} from '../types.js';
 import { spawnJsonlProcess } from './runner.js';
+
+export function mapClaudeEffort(effort: ReasoningEffort): 'low' | 'medium' | 'high' | 'xhigh' | 'max' {
+  if (effort === 'none' || effort === 'minimal') return 'low';
+  return effort;
+}
 
 export interface ClaudeParseState {
   sessionId?: string;
@@ -110,6 +121,16 @@ export class ClaudeAdapter implements AgentAdapter {
       args.push('--allowedTools', 'Read,Grep,Glob', '--permission-mode', 'plan');
     } else {
       args.push('--permission-mode', 'acceptEdits');
+    }
+
+    const effectiveModel = params.model ?? this.botConfig.model;
+    if (effectiveModel) {
+      args.push('--model', effectiveModel);
+    }
+
+    const effectiveEffort = params.reasoningEffort ?? this.botConfig.reasoningEffort;
+    if (effectiveEffort) {
+      args.push('--effort', mapClaudeEffort(effectiveEffort));
     }
 
     if (this.botConfig.extraArgs.length > 0) {

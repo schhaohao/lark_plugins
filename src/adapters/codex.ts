@@ -1,5 +1,19 @@
-import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, BotConfig } from '../types.js';
+import type {
+  AgentAdapter,
+  AgentTurnEvent,
+  AgentTurnParams,
+  BotConfig,
+  ReasoningEffort,
+} from '../types.js';
 import { spawnJsonlProcess } from './runner.js';
+
+export function mapCodexEffort(
+  effort: ReasoningEffort,
+): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' {
+  if (effort === 'none') return 'minimal';
+  if (effort === 'max') return 'xhigh';
+  return effort;
+}
 
 export interface CodexParseState {
   sessionId?: string;
@@ -115,6 +129,16 @@ export class CodexAdapter implements AgentAdapter {
       }
     }
 
+    const effectiveModel = params.model ?? this.botConfig.model;
+    const effectiveEffort = params.reasoningEffort ?? this.botConfig.reasoningEffort;
+    const modelEffortArgs: string[] = [];
+    if (effectiveModel) {
+      modelEffortArgs.push('-m', effectiveModel);
+    }
+    if (effectiveEffort) {
+      modelEffortArgs.push('-c', `model_reasoning_effort="${mapCodexEffort(effectiveEffort)}"`);
+    }
+
     const args: string[] = [];
 
     if (params.sessionId) {
@@ -125,6 +149,7 @@ export class CodexAdapter implements AgentAdapter {
         '--skip-git-repo-check',
         '-c',
         `sandbox_mode="${sandboxMode}"`,
+        ...modelEffortArgs,
         ...imageArgs,
         ...this.botConfig.extraArgs,
         params.sessionId,
@@ -139,6 +164,7 @@ export class CodexAdapter implements AgentAdapter {
         sandboxMode,
         '-C',
         params.cwd,
+        ...modelEffortArgs,
         ...imageArgs,
         ...this.botConfig.extraArgs,
         '-',

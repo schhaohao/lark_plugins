@@ -31,10 +31,13 @@ const botConfigSchema = z.object({
   promptMode: z.enum(['stdin', 'arg']).default('stdin'),
   env: z.record(z.string(), z.string()).default({}),
 
+  // Model & reasoning effort (unified across all drivers)
+  model: z.string().optional(),
+  reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+
   // OpenAI-compatible HTTP driver fields
   baseUrl: z.string().optional(),
   apiKey: z.string().optional(),
-  model: z.string().optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().positive().optional(),
   enableReadTools: z.boolean().default(true),
@@ -159,7 +162,7 @@ export function resolveProjectOrPath(
 
 function inferDriver(id: string, raw: z.infer<typeof botConfigSchema>): DriverType {
   if (raw.driver) return raw.driver as DriverType;
-  if (raw.baseUrl || raw.model) return 'openai-compatible';
+  if (raw.baseUrl) return 'openai-compatible';
   const lower = id.toLowerCase();
   if (lower === 'claude' || raw.command === 'claude') return 'claude-cli';
   if (lower === 'codex' || raw.command === 'codex') return 'codex-cli';
@@ -239,6 +242,7 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
       baseUrl: rawBot.baseUrl,
       apiKey: rawBot.apiKey,
       model: rawBot.model,
+      reasoningEffort: rawBot.reasoningEffort,
       temperature: rawBot.temperature,
       maxTokens: rawBot.maxTokens,
       enableReadTools: rawBot.enableReadTools,

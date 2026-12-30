@@ -96,6 +96,9 @@ agents:
     cardTemplate: "purple"
     telegramBotToken: "${TELEGRAM_CLAUDE_BOT_TOKEN}"
     command: "claude"
+    # Optional unified model & reasoning effort (omit to inherit local CLI defaults)
+    # model: "sonnet"              # e.g. "opus" | "sonnet"
+    # reasoningEffort: "medium"    # low | medium | high | xhigh | max
     extraArgs: []
     timeoutMs: 300000
     persona: |
@@ -114,6 +117,9 @@ agents:
     cardTemplate: "blue"
     telegramBotToken: "${TELEGRAM_CODEX_BOT_TOKEN}"
     command: "codex"
+    # Optional unified model & reasoning effort (omit to inherit ~/.codex/config.toml)
+    # model: "gpt-5.4"             # e.g. "gpt-5.4" | "o3"
+    # reasoningEffort: "high"      # minimal | low | medium | high | xhigh
     extraArgs: []
     timeoutMs: 300000
     persona: |
@@ -132,6 +138,9 @@ agents:
     cardTemplate: "turquoise"
     telegramBotToken: "${TELEGRAM_AGY_BOT_TOKEN}"
     command: "agy"
+    # Optional unified model & reasoning effort (run `agy models` to list available models)
+    # model: "neon"                # e.g. "neon" | "carbon" | "hydrogen" | "orchestrator"
+    # reasoningEffort: "high"      # none | low | medium | high | xhigh | max
     extraArgs: []
     timeoutMs: 300000
     persona: |
@@ -169,6 +178,7 @@ agents:
     baseUrl: "https://api.x.ai/v1"
     apiKey: "${XAI_API_KEY}"
     model: "grok-3"
+    # reasoningEffort: "high"      # optional for API models that support reasoning_effort
     enableReadTools: true
     maxToolSteps: 6
     appId: "${FEISHU_GROK_APP_ID}"

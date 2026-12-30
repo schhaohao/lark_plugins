@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Attachment, BotId, RoomMessage, RoomMode, RoomState, SenderRole } from './types.js';
+import type {
+  Attachment,
+  BotId,
+  ReasoningEffort,
+  RoomAgentOverride,
+  RoomMessage,
+  RoomMode,
+  RoomState,
+  SenderRole,
+} from './types.js';
 
 export class HubStore {
   private readonly db: DatabaseSync;
@@ -64,6 +73,15 @@ export class HubStore {
       CREATE TABLE IF NOT EXISTS processed_events (
         event_key TEXT PRIMARY KEY,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS room_agent_overrides (
+        chat_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        model TEXT,
+        reasoning_effort TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, bot_id)
       );
     `);
 
@@ -360,6 +378,58 @@ export class HubStore {
     const latest = this.getLatestMessageId(chatId);
     for (const botId of botIds) {
       this.setBotCursor(chatId, botId, latest);
+    }
+  }
+
+  getAgentOverride(chatId: string, botId: BotId): RoomAgentOverride {
+    const row = this.db
+      .prepare(
+        `SELECT model, reasoning_effort FROM room_agent_overrides WHERE chat_id = ? AND bot_id = ?`,
+      )
+      .get(chatId, botId) as { model: string | null; reasoning_effort: string | null } | undefined;
+    if (!row) return {};
+    return {
+      model: row.model ?? undefined,
+      reasoningEffort: (row.reasoning_effort as ReasoningEffort | null) ?? undefined,
+    };
+  }
+
+  setAgentOverride(chatId: string, botId: BotId, patch: { model?: string | null; reasoningEffort?: ReasoningEffort | null }): RoomAgentOverride {
+    const current = this.getAgentOverride(chatId, botId);
+    const nextModel = patch.model === undefined ? current.model : (patch.model ?? undefined);
+    const nextEffort =
+      patch.reasoningEffort === undefined
+        ? current.reasoningEffort
+        : (patch.reasoningEffort ?? undefined);
+
+    if (!nextModel && !nextEffort) {
+      this.db
+        .prepare(`DELETE FROM room_agent_overrides WHERE chat_id = ? AND bot_id = ?`)
+        .run(chatId, botId);
+      return {};
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO room_agent_overrides (chat_id, bot_id, model, reasoning_effort, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id, bot_id) DO UPDATE SET
+           model = excluded.model,
+           reasoning_effort = excluded.reasoning_effort,
+           updated_at = excluded.updated_at`,
+      )
+      .run(chatId, botId, nextModel ?? null, nextEffort ?? null, Date.now());
+
+    return { model: nextModel, reasoningEffort: nextEffort };
+  }
+
+  clearRoomAgentOverrides(chatId: string, botId?: BotId): void {
+    if (botId) {
+      this.db
+        .prepare(`DELETE FROM room_agent_overrides WHERE chat_id = ? AND bot_id = ?`)
+        .run(chatId, botId);
+    } else {
+      this.db.prepare(`DELETE FROM room_agent_overrides WHERE chat_id = ?`).run(chatId);
     }
   }
 }

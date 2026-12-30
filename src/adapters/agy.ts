@@ -1,5 +1,18 @@
-import type { AgentAdapter, AgentTurnEvent, AgentTurnParams, BotConfig } from '../types.js';
+import type {
+  AgentAdapter,
+  AgentTurnEvent,
+  AgentTurnParams,
+  BotConfig,
+  ReasoningEffort,
+} from '../types.js';
 import { spawnJsonlProcess } from './runner.js';
+
+export function mapAgyEffort(
+  effort: ReasoningEffort,
+): 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' {
+  if (effort === 'minimal') return 'low';
+  return effort;
+}
 
 export interface AgyParseState {
   sessionId?: string;
@@ -231,6 +244,16 @@ export class AgyAdapter implements AgentAdapter {
       args.push('--mode', 'plan', '--sandbox');
     } else {
       args.push('--mode', 'accept-edits');
+    }
+
+    const effectiveModel = params.model ?? this.botConfig.model;
+    if (effectiveModel) {
+      args.push('--model', effectiveModel);
+    }
+
+    const effectiveEffort = params.reasoningEffort ?? this.botConfig.reasoningEffort;
+    if (effectiveEffort) {
+      args.push('--effort', mapAgyEffort(effectiveEffort));
     }
 
     if (this.botConfig.extraArgs.length > 0) {

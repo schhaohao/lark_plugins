@@ -27,11 +27,16 @@ export class CustomCliAdapter implements AgentAdapter {
       return;
     }
 
+    const effectiveModel = params.model ?? this.botConfig.model ?? '';
+    const effectiveEffort = params.reasoningEffort ?? this.botConfig.reasoningEffort ?? '';
+
     let promptInserted = false;
     const args = this.botConfig.extraArgs.map((arg) => {
       let out = arg
         .replaceAll('{{cwd}}', params.cwd)
         .replaceAll('{{mode}}', params.mode)
+        .replaceAll('{{model}}', effectiveModel)
+        .replaceAll('{{effort}}', effectiveEffort)
         .replaceAll('{{session_id}}', params.sessionId ?? '');
       if (out.includes('{{prompt}}')) {
         promptInserted = true;

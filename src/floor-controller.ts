@@ -9,15 +9,17 @@ import {
   mightStillBePassPrefix,
 } from './prompts.js';
 import type { HubStore } from './store.js';
-import type {
-  AgentAdapter,
-  Attachment,
-  BotId,
-  BossMessageInput,
-  HubConfig,
-  MessageTransport,
-  RoomMode,
-  TurnStreamHandle,
+import {
+  VALID_REASONING_EFFORTS,
+  type AgentAdapter,
+  type Attachment,
+  type BotId,
+  type BossMessageInput,
+  type HubConfig,
+  type MessageTransport,
+  type ReasoningEffort,
+  type RoomMode,
+  type TurnStreamHandle,
 } from './types.js';
 import { isGitRepository, WorktreeManager } from './worktree.js';
 
@@ -65,6 +67,30 @@ export class FloorController {
     const preferred = this.config.feishu.primaryListener;
     if (this.config.bots[preferred]?.enabled) return preferred;
     return this.getAllEnabledBotIds()[0] ?? Object.keys(this.config.bots)[0];
+  }
+
+  private resolveBotByName(query: string): BotId | undefined {
+    const needle = query.replace(/^@/, '').trim().toLowerCase();
+    for (const id of this.getAllEnabledBotIds()) {
+      const bot = this.config.bots[id];
+      const names = [bot.id, bot.displayName, ...bot.aliases].map((s) => s.trim().toLowerCase());
+      if (names.includes(needle)) return id;
+    }
+    return undefined;
+  }
+
+  private getEffectiveModelAndEffort(chatId: string, botId: BotId): {
+    model?: string;
+    reasoningEffort?: ReasoningEffort;
+    overridden: boolean;
+  } {
+    const bot = this.config.bots[botId];
+    const override = this.store.getAgentOverride(chatId, botId);
+    return {
+      model: override.model ?? bot?.model,
+      reasoningEffort: override.reasoningEffort ?? bot?.reasoningEffort,
+      overridden: Boolean(override.model || override.reasoningEffort),
+    };
   }
 
   private getRuntime(chatId: string): ChatRuntime {
@@ -321,15 +347,204 @@ export class FloorController {
       const defaults = new Set(this.getDefaultSpeakersForRoom(chatId));
       const lines = this.getAllEnabledBotIds().map((id) => {
         const b = this.config.bots[id];
+        const eff = this.getEffectiveModelAndEffort(chatId, id);
         const roleTag = defaults.has(id) ? '主力（免 @ 默认参与）' : '替补（@ 随叫随到）';
-        const modelInfo = b.model ? ` / \`${b.model}\`` : '';
+        const modelInfo = eff.model ? ` · 模型 \`${eff.model}\`` : ' · 模型 `默认`';
+        const effortInfo = eff.reasoningEffort ? ` · 思考 \`${eff.reasoningEffort}\`` : '';
         const aliasInfo = b.aliases.length > 0 ? `，别名：${b.aliases.map((a) => `\`@${a}\``).join(' ')}` : '';
-        return `- **${b.displayName}** (\`${b.id}\`) · 驱动 \`${b.driver}\`${modelInfo} · ${roleTag}${aliasInfo}`;
+        return `- **${b.displayName}** (\`${b.id}\`) · 驱动 \`${b.driver}\`${modelInfo}${effortInfo} · ${roleTag}${aliasInfo}`;
       });
       await this.transport.sendNotice(chatId, primaryBot, lines.join('\n'), {
         replyToMessageId,
         title: `本群已接入 ${lines.length} 位 AI 下属`,
       });
+      return true;
+    }
+
+    // Model & reasoning effort control:
+    //   /model
+    //   /model reset [bot]
+    //   /model <bot> <modelName|default> [effort]
+    const modelCmdMatch = /^\/model(?:\s+(.*))?$/i.exec(text);
+    if (modelCmdMatch) {
+      const rest = (modelCmdMatch[1] || '').trim();
+      const parts = rest ? rest.split(/\s+/) : [];
+
+      if (parts.length === 0) {
+        const lines = this.getAllEnabledBotIds().map((id) => {
+          const b = this.config.bots[id];
+          const eff = this.getEffectiveModelAndEffort(chatId, id);
+          const tag = eff.overridden ? '（本群已覆盖）' : '';
+          return `- **${b.displayName}** (\`${b.id}\`)：模型=\`${eff.model || 'CLI 默认'}\`，思考强度=\`${eff.reasoningEffort || '默认'}\`${tag}`;
+        });
+        lines.push(
+          `\n用法：\`/model <下属> <模型名> [思考等级]\` · \`/effort <下属|all> <low|medium|high|xhigh|max|default>\` · \`/model reset\``,
+        );
+        await this.transport.sendNotice(chatId, primaryBot, lines.join('\n'), {
+          replyToMessageId,
+          title: '本群模型与思考强度配置',
+        });
+        return true;
+      }
+
+      if (parts[0].toLowerCase() === 'reset') {
+        if (parts[1]) {
+          const targetId = this.resolveBotByName(parts[1]);
+          if (!targetId) {
+            await this.transport.sendNotice(chatId, primaryBot, `未找到已启用的下属：\`${parts[1]}\``, {
+              replyToMessageId,
+              title: '重置失败',
+            });
+            return true;
+          }
+          this.store.clearRoomAgentOverrides(chatId, targetId);
+          await this.transport.sendNotice(
+            chatId,
+            primaryBot,
+            `已恢复 **${this.config.bots[targetId].displayName}** 在本群的模型与思考强度为默认配置。`,
+            { replyToMessageId, title: '已重置模型配置' },
+          );
+          return true;
+        }
+        this.store.clearRoomAgentOverrides(chatId);
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `已恢复本群所有下属的模型与思考强度为 \`config.yaml\` 默认配置。`,
+          { replyToMessageId, title: '已重置模型配置' },
+        );
+        return true;
+      }
+
+      if (parts.length < 2) {
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `用法：\`/model <下属> <模型名|default> [思考等级]\`（例如 \`/model claude opus high\`）`,
+          { replyToMessageId, title: '参数不足' },
+        );
+        return true;
+      }
+
+      const targetId = this.resolveBotByName(parts[0]);
+      if (!targetId) {
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `未找到已启用的下属：\`${parts[0]}\`（发 \`/agents\` 查看可用下属）`,
+          { replyToMessageId, title: '切换模型失败' },
+        );
+        return true;
+      }
+
+      const rawModel = parts[1];
+      const nextModel = rawModel.toLowerCase() === 'default' ? null : rawModel;
+      let nextEffort: ReasoningEffort | null | undefined = undefined;
+
+      if (parts[2]) {
+        const effLower = parts[2].toLowerCase();
+        if (effLower === 'default') {
+          nextEffort = null;
+        } else if ((VALID_REASONING_EFFORTS as readonly string[]).includes(effLower)) {
+          nextEffort = effLower as ReasoningEffort;
+        } else {
+          await this.transport.sendNotice(
+            chatId,
+            primaryBot,
+            `无效的思考等级 \`${parts[2]}\`。可选值：\`${VALID_REASONING_EFFORTS.join(' | ')} | default\``,
+            { replyToMessageId, title: '参数无效' },
+          );
+          return true;
+        }
+      }
+
+      this.store.setAgentOverride(chatId, targetId, {
+        model: nextModel,
+        reasoningEffort: nextEffort,
+      });
+      const updated = this.getEffectiveModelAndEffort(chatId, targetId);
+      await this.transport.sendNotice(
+        chatId,
+        primaryBot,
+        `已更新 **${this.config.bots[targetId].displayName}** 本群配置：模型=\`${updated.model || 'CLI 默认'}\`，思考强度=\`${updated.reasoningEffort || '默认'}\`（不影响其他群）。`,
+        { replyToMessageId, title: '模型已切换' },
+      );
+      return true;
+    }
+
+    // Reasoning effort shortcut:
+    //   /effort
+    //   /effort <bot|all> <none|minimal|low|medium|high|xhigh|max|default>
+    const effortCmdMatch = /^\/effort(?:\s+(.*))?$/i.exec(text);
+    if (effortCmdMatch) {
+      const rest = (effortCmdMatch[1] || '').trim();
+      const parts = rest ? rest.split(/\s+/) : [];
+      if (parts.length === 0) {
+        const lines = this.getAllEnabledBotIds().map((id) => {
+          const b = this.config.bots[id];
+          const eff = this.getEffectiveModelAndEffort(chatId, id);
+          return `- **${b.displayName}** (\`${b.id}\`)：思考强度=\`${eff.reasoningEffort || '默认'}\``;
+        });
+        lines.push(`\n用法：\`/effort <下属|all> <${VALID_REASONING_EFFORTS.join('|')}|default>\``);
+        await this.transport.sendNotice(chatId, primaryBot, lines.join('\n'), {
+          replyToMessageId,
+          title: '本群思考强度配置',
+        });
+        return true;
+      }
+
+      if (parts.length < 2) {
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `用法：\`/effort <下属|all> <${VALID_REASONING_EFFORTS.join('|')}|default>\`（如 \`/effort all high\` 或 \`/effort codex xhigh\`）`,
+          { replyToMessageId, title: '参数不足' },
+        );
+        return true;
+      }
+
+      const rawLevel = parts[1].toLowerCase();
+      if (rawLevel !== 'default' && !(VALID_REASONING_EFFORTS as readonly string[]).includes(rawLevel)) {
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `无效的思考等级 \`${parts[1]}\`。可选值：\`${VALID_REASONING_EFFORTS.join(' | ')} | default\``,
+          { replyToMessageId, title: '参数无效' },
+        );
+        return true;
+      }
+      const nextEffort: ReasoningEffort | null =
+        rawLevel === 'default' ? null : (rawLevel as ReasoningEffort);
+
+      if (parts[0].toLowerCase() === 'all') {
+        for (const id of this.getAllEnabledBotIds()) {
+          this.store.setAgentOverride(chatId, id, { reasoningEffort: nextEffort });
+        }
+        await this.transport.sendNotice(
+          chatId,
+          primaryBot,
+          `已将本群所有下属的思考强度统一调整为 **\`${nextEffort ?? '默认'}\`**（不影响其他群）。`,
+          { replyToMessageId, title: '全员思考强度已更新' },
+        );
+        return true;
+      }
+
+      const targetId = this.resolveBotByName(parts[0]);
+      if (!targetId) {
+        await this.transport.sendNotice(chatId, primaryBot, `未找到已启用的下属：\`${parts[0]}\``, {
+          replyToMessageId,
+          title: '调整失败',
+        });
+        return true;
+      }
+      this.store.setAgentOverride(chatId, targetId, { reasoningEffort: nextEffort });
+      const updated = this.getEffectiveModelAndEffort(chatId, targetId);
+      await this.transport.sendNotice(
+        chatId,
+        primaryBot,
+        `已将 **${this.config.bots[targetId].displayName}** 在本群的思考强度调整为 **\`${updated.reasoningEffort || '默认'}\`**。`,
+        { replyToMessageId, title: '思考强度已更新' },
+      );
       return true;
     }
 
@@ -463,8 +678,11 @@ export class FloorController {
       const sessionLines = enabled.map((id) => {
         const sid = this.store.getAgentSession(chatId, id);
         const cursor = this.store.getBotCursor(chatId, id);
+        const eff = this.getEffectiveModelAndEffort(chatId, id);
         const bot = this.config.bots[id];
-        return `- **${bot.displayName}** (\`${bot.driver}\`)：session=\`${sid ? sid.slice(0, 14) + '…' : '未建立'}\`，已读游标=#${cursor}`;
+        const modelTag = eff.model || '默认';
+        const effortTag = eff.reasoningEffort ? `/${eff.reasoningEffort}` : '';
+        return `- **${bot.displayName}** (\`${bot.driver}\`, \`${modelTag}${effortTag}\`)：session=\`${sid ? sid.slice(0, 14) + '…' : '未建立'}\`，已读游标=#${cursor}`;
       });
       const summary = [
         `- **群 ID**：\`${chatId}\`${presetName ? `（${presetName}）` : ''}`,
@@ -495,7 +713,9 @@ export class FloorController {
         `- \`总结\` 或 \`/summary\`：汇总讨论结论与待拍板事项`,
         `- \`/cwd <路径或项目别名>\`：为**当前群**绑定独立项目目录（自动重置本群会话）`,
         `- \`/projects\`：查看快捷项目别名列表`,
-        `- \`/agents\`：查看所有已接入的 AI 下属与驱动类型`,
+        `- \`/agents\`：查看所有已接入的 AI 下属、驱动、模型与思考等级`,
+        `- \`/model [下属 模型 [思考等级] | reset]\`：查看或热切换本群某下属的模型与思考强度`,
+        `- \`/effort [下属|all 等级|default]\`：快速调整单个或全员下属的思考强度（如 \`/effort all high\`）`,
         `- \`/mode discuss\` | \`/mode work\`：切换只读讨论 / 授权改代码模式`,
         `- \`/worktree on|off|status|clean\`：开关或查看多 Agent 并发写代码 Git Worktree 隔离`,
         `- \`/rounds <1-30>\`：调整自主讨论轮数上限`,
@@ -642,6 +862,9 @@ export class FloorController {
       return streamRef.current;
     };
 
+    const { model: effectiveModel, reasoningEffort: effectiveEffort } =
+      this.getEffectiveModelAndEffort(chatId, botId);
+
     try {
       for await (const event of adapter.runTurn({
         prompt,
@@ -649,6 +872,8 @@ export class FloorController {
         sessionId: existingSessionId,
         cwd: effectiveCwd,
         mode: state.mode,
+        model: effectiveModel,
+        reasoningEffort: effectiveEffort,
         attachments: unseenAttachments,
         signal: abortController.signal,
       })) {
