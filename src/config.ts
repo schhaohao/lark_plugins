@@ -68,6 +68,8 @@ const rawConfigSchema = z.object({
     .default({}),
   room: z
     .object({
+      historyTools: z.boolean().default(true),
+      contextTokens: z.number().int().min(512).max(100000).default(8000),
       maxAutoTurns: z.number().int().min(1).max(30).default(5),
       defaultSpeakers: z.array(z.string().min(1)).optional(),
       // Backwards-compatible alias for defaultSpeakers
@@ -328,6 +330,8 @@ export function loadConfig(opts?: { configPath?: string; localMode?: boolean }):
       dbPath: resolvePathWithHome(parsed.storage.dbPath, process.cwd()),
     },
     room: {
+      historyTools: parsed.room.historyTools,
+      contextTokens: parsed.room.contextTokens,
       maxAutoTurns: parsed.room.maxAutoTurns,
       defaultSpeakers: defaultSpeakers.length > 0 ? defaultSpeakers : enabledIds,
       bossName: parsed.room.bossName,

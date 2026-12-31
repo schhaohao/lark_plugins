@@ -172,6 +172,7 @@ export interface TelegramMessageStreamerOptions {
 
 export class TelegramMessageStreamer implements TurnStreamHandle {
   private sentMessageId: number | undefined;
+  get externalId() { return this.sentMessageId ? String(this.sentMessageId) : undefined; }
   private latestText = '';
   private latestStatus: string;
   private lastFlushedAt = 0;
@@ -339,7 +340,9 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
       const retryAfter = extractRetryAfterSeconds(err);
       if (retryAfter) {
         await new Promise((r) => setTimeout(r, (retryAfter + 1) * 1000));
-        await this.opts.api.editMessageText(tgChatId, messageId, markdownChunk).catch(() => {});
+        await this.opts.api.editMessageText(tgChatId, messageId, markdownChunk).catch(err => {
+          if (!isMessageNotModifiedError(err)) throw err;
+        });
         return;
       }
       // Fallback to plain text if Telegram rejects HTML entities or length overflow after escaping
@@ -349,6 +352,7 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
             bot: this.opts.bot.id,
             error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
           });
+          throw fallbackErr;
         }
       });
     }
@@ -373,6 +377,7 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
             bot: this.opts.bot.id,
             error: err instanceof Error ? err.message : String(err),
           });
+          throw err;
         });
     }
   }

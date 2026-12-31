@@ -111,6 +111,11 @@ export function buildIncrementalPrompt(params: {
     if (delivery.recoveryIds?.length) lines.push('[恢复会话] 已补入最近历史，请勿重复执行历史操作。');
     if (request.parentId) lines.push(`[用户引用] #${request.parentId}`);
     if (request.missingParent) lines.push('[引用缺失] 无法取得原文。若问题依赖该引用，请先向用户确认。');
+    if (request.handoffs?.length) {
+      lines.push('[待办] 每项单独写一行 [答复 H编号] 内容 或 [阻塞 H编号] 原因，不代答其他编号。');
+      for (const x of request.handoffs) lines.push(`H${x.id} 来自 ${x.sender} #${x.source} ${x.instruction || '请回应来源消息'}`);
+    }
+    if (!extraInstruction) lines.push('委托同事时可单独写一行 [请求 @同事名] 具体问题，避免重复派发。');
     if (request.peerIds.length) lines.push(`[同事请求] 优先回应 ${request.peerIds.map(id => '#' + id).join('、')}`);
     if (delivery.omitted) lines.push(`[上下文范围] 省略了 ${delivery.omitted} 条背景消息。`);
   }

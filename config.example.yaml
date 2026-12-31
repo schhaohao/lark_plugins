@@ -32,6 +32,9 @@ storage:
   dbPath: "./data/hub.db"
 
 room:
+  # 每轮新增文本预算（估算），以及当前任务内的只读历史查询
+  contextTokens: 8000
+  historyTools: true
   # Max autonomous agent turns after a Boss message before pausing for Boss input
   maxAutoTurns: 5
   # Default speakers when Boss posts without @mentioning anyone.

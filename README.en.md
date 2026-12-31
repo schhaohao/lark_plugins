@@ -118,7 +118,13 @@ Use `/board` to inspect the task and `/board help` for commands. Public replies 
 
 In work mode, the Hub can share a limited list of newly changed tracked paths relative to the initial Git commit. It excludes pre-existing edits, untracked files and some sensitive path patterns. These observations do not establish authorship. The Hub does not automatically include patch bodies.
 
-### 3. Isolation & Reset Boundaries
+### 3. Durable handoffs and scoped history
+
+Each explicit line such as `[请求 @Codex] Review cursor handling` creates a numbered request. Use `[答复 H1] Result` or `[阻塞 H1] Reason` for each assigned item. Check `/pending`, inspect `/pending H1`, resume with `/resume H1` or cancel with `/cancel H1`. The last speaker can delegate even at the round limit. Run one scheduler per database. Check for existing side effects before resuming interrupted work. When delivery is uncertain, check the channel before cancelling or replacing the request.
+
+Use `/context codex --preview` to estimate the next input. The default `room.contextTokens` budget is 8000 estimated text tokens. Private history and image costs are separate. Set `room.historyTools: false` to disable active lookups. Claude CLI and Codex Exec use an ephemeral stdio MCP bridge on POSIX with mkfifo. Persistent Codex and AGY clients can request a read-only lookup in discuss mode via a single line such as `[查询] {"name":"get_message","arguments":{"messageId":42}}`. OpenAI-compatible clients use function calls when enableReadTools is enabled. Queries are restricted to the active task and snapshot. Continuations may incur extra model charges.
+
+### 4. Isolation & Reset Boundaries
 - **Strict per-room isolation**: Group A (Project A) and Group B (Project B) keep completely separate `room_messages`, `bot_cursors`, `agent_sessions`, `cwd`, `mode`, and `/model` / `/effort` overrides keyed by `chat_id`;
 - **Instant Boss preemption**: Any new Boss message increments `epoch_id`, aborts in-flight child processes, and discards stale outputs so they never pollute `GroupBus`;
 - **Clean session resets**: Running `/cwd <project>`, `/worktree on|off`, or `/new` automatically clears `agent_sessions` for **that room only**, binding fresh sessions cleanly to the target directory.

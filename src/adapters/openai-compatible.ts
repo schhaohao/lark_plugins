@@ -1,3 +1,4 @@
+import { historyTools } from '../context/query-service.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type {
@@ -133,7 +134,12 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       if (this.botConfig.temperature !== undefined) body.temperature = this.botConfig.temperature;
       if (this.botConfig.maxTokens !== undefined) body.max_tokens = this.botConfig.maxTokens;
       if (toolsEnabled) {
-        body.tools = READONLY_TOOL_DEFINITIONS;
+        body.tools = params.history ? [
+          ...READONLY_TOOL_DEFINITIONS,
+          ...historyTools.map(({ name, description, inputSchema }) => ({
+            type: 'function', function: { name, description, parameters: inputSchema },
+          })),
+        ] : READONLY_TOOL_DEFINITIONS;
         body.tool_choice = 'auto';
       }
 
@@ -222,7 +228,9 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
         for (const call of parsed.toolCalls) {
           const toolName = call.function.name;
           yield { type: 'tool_start', toolName };
-          const output = executeReadonlyTool(params.cwd, toolName, call.function.arguments);
+          const output = params.history && historyTools.some(t => t.name === toolName)
+            ? params.history.call(toolName, JSON.parse(call.function.arguments || '{}'))
+            : executeReadonlyTool(params.cwd, toolName, call.function.arguments);
           yield { type: 'tool_end', toolName };
           history.push({
             role: 'tool',

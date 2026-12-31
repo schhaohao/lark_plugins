@@ -230,11 +230,7 @@ export class TelegramGateway implements MessageTransport {
       if (!from || from.is_bot) return;
 
       const dedupKey = `tg:${msg.chat.id}:${msg.message_id}`;
-      if (!this.store.markEventProcessed(dedupKey)) {
-        log.debug('Duplicate Telegram message ignored', { dedupKey, receivedByBotId });
-        return;
-      }
-
+      if (this.store.hasProcessedEvent(dedupKey)) return;
       const roomId = buildTelegramRoomId(msg.chat.id, {
         threadId: msg.message_thread_id,
         isTopicMessage: msg.is_topic_message,
@@ -289,6 +285,7 @@ export class TelegramGateway implements MessageTransport {
 
       if (this.onBossMessage) {
         await this.onBossMessage({
+          eventKey: dedupKey,
           chatId: roomId,
           messageId: String(msg.message_id),
           parentMessageId: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,

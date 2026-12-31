@@ -143,6 +143,10 @@ export class CodexExecAdapter implements AgentAdapter {
       modelEffortArgs.push('-c', `model_reasoning_effort="${mapCodexEffort(effectiveEffort)}"`);
     }
 
+    if (params.historyMcp) {
+      modelEffortArgs.push('-c', 'mcp_servers.lark_history.command=' + JSON.stringify(params.historyMcp.command),
+        '-c', 'mcp_servers.lark_history.args=' + JSON.stringify(params.historyMcp.args));
+    }
     const args: string[] = [];
 
     if (params.sessionId) {

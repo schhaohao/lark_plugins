@@ -155,6 +155,7 @@ export interface FeishuCardStreamerOptions {
 
 export class FeishuCardStreamer implements TurnStreamHandle {
   private messageId: string | undefined;
+  get externalId() { return this.messageId; }
   private latestMarkdown = '';
   private latestStatus: string;
   private lastFlushedAt = 0;

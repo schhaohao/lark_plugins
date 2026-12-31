@@ -212,15 +212,7 @@ export class FeishuGateway implements MessageTransport {
         }
       }
 
-      // Atomic deduplication across all WSClients AFTER authorization check
-      if (!this.store.markEventProcessed(message.message_id)) {
-        log.debug('Duplicate Feishu message ignored', {
-          messageId: message.message_id,
-          receivedByBotId,
-        });
-        return;
-      }
-
+      if (this.store.hasProcessedEvent(message.message_id)) return;
       if (senderUserId) {
         this.lastBossUserIdByChat.set(message.chat_id, senderUserId);
       }
@@ -254,6 +246,7 @@ export class FeishuGateway implements MessageTransport {
 
       if (this.onBossMessage) {
         await this.onBossMessage({
+          eventKey: message.message_id,
           chatId: message.chat_id,
           messageId: message.message_id,
           parentMessageId: message.parent_id,

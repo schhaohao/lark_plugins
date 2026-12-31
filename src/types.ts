@@ -1,3 +1,4 @@
+import type { QueryService } from './context/query-service.js';
 export type BotId = string;
 
 export type DriverType =
@@ -90,6 +91,8 @@ export interface HubConfig {
     dbPath: string;
   };
   room: {
+    contextTokens?: number;
+    historyTools?: boolean;
     maxAutoTurns: number;
     defaultSpeakers: BotId[];
     bossName: string;
@@ -156,6 +159,8 @@ export interface AgentTurnEvent {
 }
 
 export interface AgentTurnParams {
+  history?: QueryService;
+  historyMcp?: {command: string; args: string[]};
   prompt: string;
   systemPrompt?: string;
   sessionId?: string;
@@ -175,6 +180,7 @@ export interface AgentAdapter {
 }
 
 export interface TurnStreamHandle {
+  readonly externalId?: string;
   update(markdown: string, status?: string): Promise<void>;
   finish(finalMarkdown: string, status?: string): Promise<string | undefined>;
   cancel(reason?: string): Promise<void>;
@@ -197,6 +203,7 @@ export interface MessageTransport {
 export interface BossMessageInput {
   chatId: string;
   messageId?: string;
+  eventKey?: string;
   parentMessageId?: string;
   senderOpenId?: string;
   senderName?: string;

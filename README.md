@@ -127,7 +127,33 @@ sequenceDiagram
 
 在 work 模式下，Hub 会比较执行前后 Git 已跟踪文件相对基线的差异，记录部分新增差异的路径和基线，跳过原本已有改动的路径、未跟踪文件和部分敏感路径。不会自动收集补丁正文，也不能仅凭路径判断改动归属。Agent 主动写入公开回复的内容仍会共享。
 
-### 3. 上下文隔离与重置边界
+### 3. 交接请求、输入预算与历史查询
+
+假设 Claude 回复了两行：
+
+```text
+[请求 @Codex] 检查游标在长对话中是否漏掉新问题
+[请求 @Codex] 检查服务重启后是否能恢复
+```
+
+Hub 会生成两个独立编号。Codex 可在一次调用中逐项回复，例如 `[答复 H1] 已复现` 和 `[阻塞 H2] 缺少重启日志`。实际编号以 `/pending` 为准。未答、静默或阻塞的请求会保留。只有单个普通点名允许无标签回复。引用、代码块和共享报告中的示例不会作为正文点名触发调度。
+
+- `/pending` 列出当前任务的未结项，`/pending H2` 查看指定项、来源和回复编号。
+- 达到发言上限后，最后一个请求也会持久化。用 `/continue` 优先处理当前模式可恢复的待办，`/resume H2` 指定单项，`/cancel H2` 取消单项。显式重试前请先核对上次执行是否已经修改文件。
+- 启动时保留未领取的请求，执行中断的请求转阻塞。最终发布回执不明时显示「发布状态未知」，请先核对群消息，取消旧项后再决定是否另发请求。Hub 不会自动重发或重新执行。每个数据库只运行一个调度进程。
+- `room.contextTokens` 默认 8000，按中英文字符估算每轮 Hub 新增文本，另有 96,000 字节的提示词上限。原生会话、图片及工具内部开销不包含在此估算内。必选内容无法容纳时不调用模型。`/context codex --preview` 可按当前目录估算下一轮，不领取请求。
+- `room.historyTools` 默认开启。每次执行限定当前群、任务、Agent、代次和消息快照，最多 3 次不同查询，结果合计约 2000 tokens。工具有 get_message、get_thread、search_messages、get_board、get_handoff 和 get_artifacts。可通过 `/context codex` 核对实际查询和选中的消息编号。
+
+| 驱动 | 查询路径 |
+|---|---|
+| claude-cli、codex-exec | 通过本轮临时 MCP 配置连接只读 stdio 服务。需要 POSIX mkfifo。无法启动桥接时保留基础上下文 |
+| codex-cli、codex-app-server、agy-cli | 只在 discuss 模式支持单行查询协议，例如 `[查询] {"name":"get_message","arguments":{"messageId":42}}`，有可恢复会话才续答 |
+| openai-compatible | 开启 enableReadTools 后使用原生函数调用，受 maxToolSteps 限制 |
+| 其他驱动 | 保留基础上下文与文本交接 |
+
+查询续答可能产生额外模型费用。设 `room.historyTools: false` 可禁用主动查询。已有 SQLite 数据库首次打开时自动新增表，不会从旧聊天中的提及反向派发任务。正式升级前请停止旧进程并备份数据库。
+
+### 4. 上下文隔离与重置边界
 - **跨群彻底隔离**：群 A（项目 A）和群 B（项目 B）的 `room_messages`、`bot_cursors`、`agent_sessions`、`cwd`、`mode`、`/model` 覆盖全部按 `chat_id` 独立存储，绝不串台；
 - **老板插话打断**：老板发新消息时立即递增 `epoch_id` 并强杀过时子进程，丢弃过期输出，不污染 `GroupBus`；
 - **自动/手动重置**：发 `/cwd <新项目>`、`/worktree on|off` 或 `/new` 时，自动清理当前群的 `agent_sessions` 开启干净上下文（不影响其他群）。
@@ -235,6 +261,8 @@ npm run dev             # 启动长连接服务
 | `/worktree on\|off\|status\|clean` | 开启/关闭/查看/清理多 Agent 并发改代码 Git Worktree 隔离 |
 | `/rounds <1-30>` | 动态调整自主讨论轮数上限（默认 5 轮） |
 | `/new` | 清空本群所有下属会话，开启新话题 |
+| `/pending [H编号]` | 查询待办及其来源 |
+| `/resume H编号` / `/cancel H编号` | 恢复或取消指定请求 |
 | `/board` / `/board help` | 查看当前任务记录和操作方法 |
 | `/context [Agent]` | 查看最近一次上下文投递元数据 |
 | `/status` / `/help` | 查看当前群 ID、目录、模式、会话状态或指令列表 |

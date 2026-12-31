@@ -1,3 +1,4 @@
+import type { Handoff } from '../collaboration/handoffs.js';
 import type { BoardSnapshot } from '../memory/blackboard.js';
 import type { DeliveryRecord, HubStore } from '../store.js';
 import type { BotId, RoomMessage } from '../types.js';
@@ -8,6 +9,7 @@ export interface TurnRequest {
   parentId?: number;
   missingParent?: boolean;
   peerIds: number[];
+  handoffs?: Handoff[];
   instruction?: string;
 }
 
@@ -29,7 +31,7 @@ export function buildTurnContext(store: HubStore, chatId: string, request: TurnR
   const through = store.getLatestMessageId(chatId);
   const board = store.board.snapshot(chatId);
   const anchors = store.getRequestAnchors(chatId);
-  const triggerIds = [...new Set([userMessageId, ...anchors, ...peerIds, ...(parentId ? [parentId] : [])])];
+  const triggerIds = [...new Set([userMessageId, ...anchors, ...peerIds, ...(request.handoffs ?? []).flatMap(x => x.parent ? [x.source,x.parent] : [x.source]), ...(parentId ? [parentId] : [])])];
   const { recent, required, total } = store.getContextCandidates(chatId, botId, after, through, triggerIds, WINDOW);
   if (required.length !== triggerIds.length) throw new Error('Missing required context');
   const selected = new Map(required.map(m => [m.id, m]));

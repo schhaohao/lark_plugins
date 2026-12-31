@@ -1,3 +1,5 @@
+import { QueryService, type QueryScope } from './context/query-service.js';
+import { HandoffStore } from './collaboration/handoffs.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Blackboard } from './memory/blackboard.js';
@@ -23,11 +25,18 @@ export interface DeliveryRecord {
   boardRevision?: number;
   boardIds?: number[];
   recoveryIds?: number[];
-  outcome: 'completed' | 'pass' | 'error' | 'timeout' | 'empty' | 'publish_failed';
+  turnId?: string;
+  handoffIds?: number[];
+  tokens?: number;
+  budget?: number;
+  droppedIds?: number[];
+  queries?: string[];
+  outcome: 'context_overflow' | 'completed' | 'pass' | 'error' | 'timeout' | 'empty' | 'publish_failed';
 }
 
 export class HubStore {
   private readonly db: DatabaseSync;
+  readonly handoffs: HandoffStore;
   readonly board: Blackboard;
 
   constructor(dbPath: string) {
@@ -36,6 +45,7 @@ export class HubStore {
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.handoffs = new HandoffStore(this.db);
     this.board = new Blackboard(this.db);
   }
 
@@ -133,6 +143,10 @@ export class HubStore {
 
   close(): void {
     this.db.close();
+  }
+
+  hasProcessedEvent(eventKey: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM processed_events WHERE event_key = ?').get(eventKey);
   }
 
   markEventProcessed(eventKey: string): boolean {
@@ -241,6 +255,7 @@ export class HubStore {
     if (!current) {
       throw new Error(`Room state not initialized for chatId=${chatId}`);
     }
+    this.handoffs.suspend(chatId);
     const nextEpoch = current.epochId + 1;
     this.updateRoomState(chatId, { epochId: nextEpoch });
     return nextEpoch;
@@ -332,6 +347,10 @@ export class HubStore {
   rememberUserRequest(chatId: string, id: number): void {
     this.db.prepare(`UPDATE room_state SET first_request_id = COALESCE(first_request_id, ?),
       latest_request_id = ? WHERE chat_id = ?`).run(id, id, chatId);
+  }
+
+  queries(scope: QueryScope) {
+    return new QueryService(this.db, scope);
   }
 
   getRequestAnchors(chatId: string): number[] {
@@ -435,6 +454,7 @@ export class HubStore {
   }
 
   advanceAllCursorsToLatest(chatId: string, botIds: BotId[]): void {
+    this.handoffs.suspend(chatId, true);
     const latest = this.getLatestMessageId(chatId);
     this.db.prepare('UPDATE room_state SET first_request_id = NULL, latest_request_id = NULL, context_floor = ? WHERE chat_id = ?').run(latest, chatId);
     this.db.prepare('DELETE FROM context_deliveries WHERE chat_id = ?').run(chatId);

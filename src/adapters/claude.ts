@@ -118,11 +118,14 @@ export class ClaudeAdapter implements AgentAdapter {
     }
 
     if (params.mode === 'discuss') {
-      args.push('--allowedTools', 'Read,Grep,Glob', '--permission-mode', 'plan');
+      args.push('--allowedTools', params.historyMcp ? 'Read,Grep,Glob,mcp__lark_history' : 'Read,Grep,Glob', '--permission-mode', 'plan');
     } else {
       args.push('--permission-mode', 'acceptEdits');
     }
 
+    if (params.historyMcp) {
+      args.push('--mcp-config', JSON.stringify({ mcpServers: { lark_history: params.historyMcp } }));
+    }
     const effectiveModel = params.model ?? this.botConfig.model;
     if (effectiveModel) {
       args.push('--model', effectiveModel);

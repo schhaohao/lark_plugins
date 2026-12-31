@@ -788,3 +788,195 @@ test('board: restart recovers task and recent history without crossing room or r
   assert.equal(store.board.snapshot('a'), undefined);
   assert.ok(store.board.snapshot('b'));
 });
+
+test('handoff: final allowed turn delegates to bench and survives restart, duplicate events, and /continue', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-h-'));
+  const file = path.join(dir, 'db');
+  let store = new HubStore(file);
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const config = makeTestConfig(1, {defaultSpeakers:['claude']});
+  const transport = new MemoryTransport();
+  const calls: string[] = [];
+  const init = () => new FloorController(config,store,makeAdapters((id, p) => {
+    calls.push(id);
+    if (id === 'claude') return '[请求 @Codex] check resume';
+    return p.prompt.includes('H1 来自 claude') ? '[答复 H1] verified' : 'missing';
+  },0),transport);
+  let controller = init();
+  const send = async (text: string, eventKey?: string) => {
+    await controller.handleBossMessage({ chatId:'r',text,eventKey });
+    await controller.waitForIdle('r');
+  };
+  await send('review','evt');
+  await send('review','evt');
+  assert.deepEqual(calls,['claude']);
+  store.close();
+  store = new HubStore(file);
+  controller = init();
+  await send('/pending');
+  assert.match(transport.messages.at(-1)!.text,/H1.*check resume/);
+  await send('/continue');
+  assert.deepEqual(calls,['claude','codex']);
+  await send('/pending H1');
+  assert.match(transport.messages.at(-1)!.text,/answered/);
+  await send('/resume H1');
+  assert.equal(calls.length,2);
+});
+
+test('handoff: partial answers, quoted mentions, explicit retry, cancellation and task boundary',async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const transport = new MemoryTransport();
+  const calls: string[] = [];
+  const controller = new FloorController(makeTestConfig(),store,makeAdapters((id,p) => {
+    calls.push(id);
+    if (id==='claude') return '> @AGY quote\n~~~\n@AGY example\n~~~\n[请求 @Codex] first\n[请求 @Codex] second';
+    return p.prompt.includes('H1 来自') ? '[答复 H1] done' : '[答复 H2] verified';
+  },0),transport);
+  const send = async (text: string) => {
+    await controller.handleBossMessage({chatId:'r',text});
+    await controller.waitForIdle('r');
+  };
+  await send('[请求 @Codex] first\n[请求 @Codex] second');
+  assert.equal(store.handoffs.list('r',1)[0].status,'answered');
+  assert.equal(store.handoffs.list('r',2)[0].status,'blocked');
+  await send('/resume H2');
+  assert.equal(store.handoffs.list('r',2)[0].status,'answered');
+  await send('@Claude review');
+  assert.deepEqual(calls,['codex','codex','claude','codex']);
+  await send('/cancel H4');
+  assert.equal(store.handoffs.list('r',4)[0].status,'cancelled');
+  await send('/new');
+  await send('/pending H4');
+  assert.match(transport.messages.at(-1)!.text,/暂无/);
+  await send('/continue');
+  assert.equal(calls.length,4);
+});
+
+test('handoff: publication uncertainty cannot replay automatically',async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const transport = new MemoryTransport();
+  let calls=0;
+  transport.startTurnStream = async () => ({
+    externalId:'known-card',update:async()=>{},cancel:async()=>{},finish:async()=>{throw new Error('lost ACK');},
+  });
+  const controller = new FloorController(makeTestConfig(),store,makeAdapters(() => {
+    calls++; return 'answer';
+  },0),transport);
+  for(const text of ['@Codex review','/continue','/resume H1','/pending']) {
+    await controller.handleBossMessage({chatId:'r',text});
+    await controller.waitForIdle('r');
+  }
+  assert.equal(calls,1);
+  assert.match(transport.messages.at(-1)!.text,/发布状态未知.*known-card/s);
+});
+
+test('budget: preserves pins and stops before invoking model on oversized required input',async t=>{
+  const store = new HubStore(':memory:');
+  t.after(()=>store.close());
+  const config=makeTestConfig();
+  config.room.contextTokens=2500;
+  const calls:string[]=[];
+  const controller=new FloorController(config,store,makeAdapters((_,p)=>{calls.push(p.prompt);return 'ok';},0),new MemoryTransport());
+  const chatId='budget';
+  store.appendMessage({chatId,senderRole:'agy',senderName:'AGY',content:'background'.repeat(3000),epochId:0});
+  await controller.handleBossMessage({chatId,text:'@Codex pinned'});
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.length,1);
+  assert.match(calls[0],/pinned/);
+  assert.doesNotMatch(calls[0],/background/);
+  assert.deepEqual(store.latestDelivery(chatId,'codex')?.droppedIds,[1]);
+  const cursor=store.getBotCursor(chatId,'codex');
+  await controller.handleBossMessage({chatId,text:'@Codex '+ '超'.repeat(5000)});
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.length,1);
+  assert.equal(store.latestDelivery(chatId,'codex')?.outcome,'context_overflow');
+  assert.equal(store.getBotCursor(chatId,'codex'),cursor);
+});
+
+test('preview does not claim jobs, touch cursors, create sessions or call the model',async t=>{
+  const store=new HubStore(':memory:');
+  t.after(()=>store.close());
+  const transport=new MemoryTransport();
+  let calls=0;
+  const controller=new FloorController(makeTestConfig(1),store,makeAdapters(()=>{
+    calls++; return '@Codex check';
+  },0),transport);
+  const chatId='preview';
+  await controller.handleBossMessage({chatId,text:'@Claude hello'});
+  await controller.waitForIdle(chatId);
+  const before=store.handoffs.list(chatId);
+  await controller.handleBossMessage({chatId,text:'/context codex --preview'});
+  await controller.waitForIdle(chatId);
+  assert.match(transport.messages.at(-1)!.text,/可投递/);
+  assert.equal(calls,1);
+  assert.deepEqual(store.handoffs.list(chatId),before);
+  assert.equal(store.latestDelivery(chatId,'codex'),undefined);
+  assert.equal(store.getAgentSession(chatId,'codex'),undefined);
+  assert.equal(store.getBotCursor(chatId,'codex'),0);
+});
+
+test('read-only lookup continuation stays private and reuses AGY session, never replays work',async t=>{
+  const store=new HubStore(':memory:');
+  t.after(()=>store.close());
+  const transport=new MemoryTransport();
+  const calls:string[]=[];
+  const agy:AgentAdapter={
+    id:'agy',driver:'agy-cli',
+    async *runTurn(p) {
+      calls.push(p.prompt);
+      yield {type:'session',sessionId:'s'};
+      const text = p.sessionId === 's' ? '[答复 H1] yes' :
+        '[查询] {"name":"get_message","arguments":{"messageId":1}}';
+      yield {type:'delta',text:text.slice(0,2)};
+      yield {type:'delta',text:text.slice(2)};
+      yield {type:'final',text};
+    },
+  };
+  const controller=new FloorController(makeTestConfig(),store,{agy},transport);
+  const chatId='lookup';
+  await controller.handleBossMessage({chatId,text:'@AGY 问题'});
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.length,2);
+  assert.match(calls[1],/只读查询结果.*\n.*问题/);
+  assert.equal(transport.messages.length,1);
+  assert.deepEqual(store.getRecentMessages(chatId).map(x=>x.content),['@AGY 问题','[答复 H1] yes']);
+  assert.match(store.latestDelivery(chatId,'agy')!.queries![0],/get_message/);
+  await controller.handleBossMessage({chatId,text:'/mode work'});
+  await controller.handleBossMessage({chatId,text:'@AGY work'});
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.length,3);
+  assert.doesNotMatch(calls[2],/可单独回复一行/);
+});
+
+test('replay: ten window sizes, ten targeted handoffs and ten interrupted rounds',async t=>{
+  const store=new HubStore(':memory:');
+  t.after(()=>store.close());
+  const prompts=new Map<string,string>();
+  const controller=new FloorController(makeTestConfig(1),store,makeAdapters((id,p)=>{
+    if(id==='claude') return '[请求 @Codex] 复核';
+    const number=p.prompt.match(/待办[^\n]*\nH(\d+) 来自/)?.[1];
+    prompts.set(id,p.prompt);
+    return '[答复 H'+number+'] 已查';
+  },0),new MemoryTransport());
+  for(const [index,n] of [0,1,8,38,39,40,41,80,160,1000].entries()){
+    const chatId='case'+index;
+    const send=async (text:string)=>{
+      await controller.handleBossMessage({chatId,text});
+      await controller.waitForIdle(chatId);
+    };
+    await send('@Claude 演练'+index);
+    const item=store.handoffs.list(chatId)[0];
+    assert.equal(item.target,'codex');
+    assert.equal(item.status,'pending');
+    await send('/stop');
+    assert.equal(store.handoffs.list(chatId)[0].status,'suspended');
+    for(let k=0;k<n;k++) store.appendMessage({chatId,senderRole:'agy',senderName:'AGY',content:'次要背景'+k,epochId:2});
+    await send('/continue');
+    assert.ok(prompts.get('codex')?.includes('演练'+index));
+    assert.ok(prompts.get('codex')?.includes('复核'));
+    assert.equal(store.handoffs.list(chatId,item.id)[0].status,'answered');
+    assert.equal(store.handoffs.list(chatId).length,0);
+  }
+});
