@@ -228,3 +228,20 @@ test('board captures newly changed tracked paths in work mode without pre-existi
   assert.doesNotMatch(reviewer, /README\.md|config\.yaml|local\.txt|do-not-expose/);
   assert.equal(store.board.snapshot(chatId)?.items[0].kind, 'git');
 });
+
+test('worktrees distinguish truncated, normalized and case-folded identifiers', async t => {
+  const repo = initTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const manager = new WorktreeManager();
+  const prefix = 'oc_' + 'a'.repeat(31);
+  const first = await manager.ensureBotWorktree(repo, prefix + '1', 'claude');
+  const second = await manager.ensureBotWorktree(repo, prefix + '2', 'claude');
+  assert.notEqual(first.path, second.path);
+  assert.notEqual(first.branch, second.branch);
+  assert.equal((await manager.ensureBotWorktree(repo, prefix + '1', 'claude')).created, false);
+  await manager.cleanRoomWorktrees(repo, prefix + '1', ['claude']);
+  assert.ok(fs.existsSync(second.path));
+  const branch = (chat: string, bot: string) => manager.getBranchName(chat, bot).toLowerCase();
+  assert.notEqual(branch('tg:1', 'abc'), branch('tg_1', 'abc'));
+  assert.notEqual(branch('tg:1', 'abc'), branch('tg:1', 'ABC'));
+});

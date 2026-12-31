@@ -226,21 +226,15 @@ export class FeishuGateway implements MessageTransport {
         message.mentions || [],
       );
 
-      const attachments = await this.downloadMessageAttachments(
-        receivedByBotId,
-        message.chat_id,
-        message.message_id,
-        resourceRefs,
-      );
-
-      if (!text.trim() && attachments.length === 0) return;
+      if (!text.trim() && resourceRefs.length === 0) return;
+      const { chat_id: chatId, message_id: messageId } = message;
 
       log.info('Received Boss message from Feishu', {
         chatId: message.chat_id,
         messageId: message.message_id,
         receivedByBotId,
         explicitMentions,
-        attachments: attachments.length,
+        attachmentRefs: resourceRefs.length,
         preview: text.slice(0, 80),
       });
 
@@ -254,7 +248,9 @@ export class FeishuGateway implements MessageTransport {
           senderName: this.config.room.bossName,
           text,
           explicitMentions,
-          attachments,
+          downloadAttachments: resourceRefs.length ? () => this.downloadMessageAttachments(
+            receivedByBotId, chatId, messageId, resourceRefs,
+          ) : undefined,
         });
       }
     } catch (err) {

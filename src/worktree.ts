@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BotId } from './types.js';
@@ -23,7 +24,12 @@ export interface WorktreeStatusSummary {
 }
 
 function sanitizeSegment(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'room';
+  // Preserve existing simple names. Reserve a dot separator for hashed
+  // names so a literal identifier cannot alias a generated one.
+  if (/^[a-z0-9_-]{1,32}$/.test(raw)) return raw;
+  const prefix = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'room';
+  const suffix = createHash('sha256').update(raw).digest('hex').slice(0, 24);
+  return `${prefix}.${suffix}`;
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string> {

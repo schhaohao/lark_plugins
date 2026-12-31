@@ -109,7 +109,10 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     // Keep history bounded so long sessions don't exceed context limits
     if (history.length > 40) {
       const systemMsg = history[0]?.role === 'system' ? [history[0]] : [];
-      history = [...systemMsg, ...history.slice(-30)];
+      // Keep complete user turns so tool results never lose their calls.
+      const recent = history.slice(-30);
+      const firstUser = recent.findIndex(message => message.role === 'user');
+      history = firstUser < 0 ? systemMsg : [...systemMsg, ...recent.slice(firstUser)];
     }
 
     history.push({ role: 'user', content: buildUserContent(params.prompt, params.attachments) });

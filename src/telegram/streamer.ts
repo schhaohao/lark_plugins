@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createLogger } from '../logger.js';
 import type { BotConfig, BotId, TurnStreamHandle } from '../types.js';
 
@@ -223,7 +224,7 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
     }
   }
 
-  async finish(finalMarkdown: string): Promise<string | undefined> {
+  async finish(finalMarkdown: string, _status?: string, signal?: AbortSignal): Promise<string | undefined> {
     if (this.closed) return this.sentMessageId ? String(this.sentMessageId) : undefined;
     this.closed = true;
     this.clearTimer();
@@ -233,18 +234,19 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
     const { tgChatId, threadId } = parseTelegramRoomId(this.opts.roomId);
 
     this.writeChain = this.writeChain.then(async () => {
-      if (!this.sentMessageId) return;
+      if (!this.sentMessageId || signal?.aborted) return;
       const waitMs = Math.max(0, this.backoffUntil - Date.now());
       if (waitMs > 0 && waitMs <= 15_000) {
-        await new Promise((r) => setTimeout(r, waitMs));
+        await sleep(waitMs, undefined, { signal });
       }
-      await this.editHtmlWithFallback(tgChatId, this.sentMessageId, chunks[0]);
+      if (!signal?.aborted) await this.editHtmlWithFallback(tgChatId, this.sentMessageId, chunks[0], signal);
     });
     await this.writeChain;
 
     // Send continuation messages for responses exceeding Telegram's 4096-char limit
     for (let i = 1; i < chunks.length; i++) {
-      await this.sendHtmlWithFallback(tgChatId, chunks[i], threadId);
+      if (signal?.aborted) break;
+      await this.sendHtmlWithFallback(tgChatId, chunks[i], threadId, signal);
     }
 
     return this.sentMessageId ? String(this.sentMessageId) : undefined;
@@ -331,15 +333,17 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
     tgChatId: string,
     messageId: number,
     markdownChunk: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     const html = markdownToTelegramHtml(markdownChunk);
     try {
       await this.opts.api.editMessageText(tgChatId, messageId, html, { parse_mode: 'HTML' });
     } catch (err) {
-      if (isMessageNotModifiedError(err)) return;
+      if (signal?.aborted || isMessageNotModifiedError(err)) return;
       const retryAfter = extractRetryAfterSeconds(err);
       if (retryAfter) {
-        await new Promise((r) => setTimeout(r, (retryAfter + 1) * 1000));
+        await sleep((retryAfter + 1) * 1000, undefined, { signal });
+        if (signal?.aborted) return;
         await this.opts.api.editMessageText(tgChatId, messageId, markdownChunk).catch(err => {
           if (!isMessageNotModifiedError(err)) throw err;
         });
@@ -362,6 +366,7 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
     tgChatId: string,
     markdownChunk: string,
     threadId?: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     const html = markdownToTelegramHtml(markdownChunk);
     try {
@@ -370,6 +375,7 @@ export class TelegramMessageStreamer implements TurnStreamHandle {
         message_thread_id: threadId,
       });
     } catch {
+      if (signal?.aborted) return;
       await this.opts.api
         .sendMessage(tgChatId, markdownChunk, { message_thread_id: threadId })
         .catch((err) => {

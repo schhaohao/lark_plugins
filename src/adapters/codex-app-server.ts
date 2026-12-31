@@ -24,10 +24,28 @@ interface PendingRpc {
   reject: (err: Error) => void;
 }
 
-interface ActiveTurnSink {
-  threadId: string;
-  turnId?: string;
+// Each caller may stop waiting independently of other rooms using this server.
+function waitForRpc<T>(rpc: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    rpc.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+interface MessageState {
   accumulated: string;
+  itemId?: string;
+  phase?: string;
+  finalAnswer?: string;
+}
+
+interface ActiveTurnSink extends MessageState {
+  threadId: string;
+  mode: 'discuss' | 'work';
+  turnId?: string;
+  early?: Array<{ method: string; params: Record<string, unknown> }>;
   onEvent: (event: AgentTurnEvent) => void;
   onDone: () => void;
 }
@@ -39,11 +57,28 @@ interface ActiveTurnSink {
 export function translateCodexAppServerNotification(
   method: string,
   params: Record<string, unknown>,
-  state: { accumulated: string },
+  state: MessageState,
 ): { events: AgentTurnEvent[]; completed?: boolean } {
   const events: AgentTurnEvent[] = [];
 
-  if (method === 'item/agentMessage/delta') {
+  const item = params.item as Record<string, unknown> | undefined;
+  const isDelta = method === 'item/agentMessage/delta';
+  if (isDelta || item?.type === 'agentMessage') {
+    const id = isDelta ? params.itemId : item?.id;
+    if (typeof id === 'string' && id !== state.itemId) {
+      state.itemId = id;
+      state.accumulated = '';
+      state.phase = undefined;
+    }
+    if (typeof item?.phase === 'string') state.phase = item.phase;
+    // Commentary can contain mentions or lookup text. Never promote it to a reply.
+    if (state.phase === 'commentary' || state.phase === 'partial_answer') {
+      state.accumulated = '';
+      return { events };
+    }
+  }
+
+  if (isDelta) {
     const delta = typeof params.delta === 'string' ? params.delta : '';
     if (delta) {
       state.accumulated += delta;
@@ -53,7 +88,6 @@ export function translateCodexAppServerNotification(
   }
 
   if (method === 'item/started') {
-    const item = params.item as Record<string, unknown> | undefined;
     const itemType = typeof item?.type === 'string' ? item.type : '';
     if (
       itemType === 'commandExecution' ||
@@ -73,19 +107,14 @@ export function translateCodexAppServerNotification(
   }
 
   if (method === 'item/completed') {
-    const item = params.item as Record<string, unknown> | undefined;
     const itemType = typeof item?.type === 'string' ? item.type : '';
-    if (itemType === 'agentMessage' && typeof item?.text === 'string' && item.text) {
+    if (itemType === 'agentMessage' && typeof item?.text === 'string') {
       if (item.text.startsWith(state.accumulated)) {
         const missing = item.text.slice(state.accumulated.length);
-        if (missing) {
-          state.accumulated = item.text;
-          events.push({ type: 'delta', text: missing });
-        }
-      } else if (!state.accumulated) {
-        state.accumulated = item.text;
-        events.push({ type: 'delta', text: item.text });
+        if (missing) events.push({ type: 'delta', text: missing });
       }
+      state.accumulated = item.text;
+      if (state.phase === 'final_answer') state.finalAnswer = item.text;
     }
     return { events };
   }
@@ -99,7 +128,7 @@ export function translateCodexAppServerNotification(
         typeof errObj?.message === 'string' ? errObj.message : 'Codex app-server turn failed.';
       events.push({ type: 'error', text: errMsg });
     } else if (status === 'completed') {
-      events.push({ type: 'final', text: state.accumulated });
+      events.push({ type: 'final', text: state.finalAnswer ?? state.accumulated });
     }
     return { events, completed: true };
   }
@@ -138,28 +167,23 @@ export class CodexAppServerClient {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly loadedThreads = new Set<string>();
   private readonly activeTurns = new Map<string, ActiveTurnSink>();
-  private currentMode: 'discuss' | 'work' = 'discuss';
 
   constructor(
     private readonly command: string,
     private readonly env: Record<string, string> = {},
   ) {}
 
-  setCurrentMode(mode: 'discuss' | 'work'): void {
-    this.currentMode = mode;
-  }
-
   async ensureReady(): Promise<void> {
     if (this.child && this.child.exitCode === null && this.initPromise) {
       return this.initPromise;
     }
 
-    this.initPromise = this.spawnAndInitialize();
+    const init = this.spawnAndInitialize();
+    this.initPromise = init;
     try {
-      await this.initPromise;
+      await init;
     } catch (err) {
-      this.initPromise = null;
-      this.dispose();
+      if (this.initPromise === init) this.dispose();
       throw err;
     }
   }
@@ -178,7 +202,7 @@ export class CodexAppServerClient {
     rl.on('line', (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      this.handleMessageLine(trimmed);
+      if (this.child === child) this.handleMessageLine(trimmed);
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
@@ -188,26 +212,18 @@ export class CodexAppServerClient {
       }
     });
 
-    child.on('exit', (code, signal) => {
-      log.warn('codex app-server exited', { code, signal });
-      const err = new Error(`codex app-server exited (code=${code}, signal=${signal})`);
-      for (const p of this.pending.values()) {
-        p.reject(err);
-      }
-      this.pending.clear();
-      for (const sink of this.activeTurns.values()) {
-        sink.onEvent({ type: 'error', text: err.message });
-        sink.onDone();
-      }
-      this.activeTurns.clear();
-      this.loadedThreads.clear();
-      this.child = null;
-      this.initPromise = null;
-    });
-
-    child.on('error', (err) => {
-      log.error('codex app-server spawn error', { error: err.message });
-    });
+    // A spawn error (e.g. ENOENT) need not emit exit. Old children must
+    // never reject requests belonging to a newly started server.
+    const fail = (err: Error) => {
+      if (this.child !== child) return;
+      log.warn('codex app-server unavailable', { error: err.message });
+      this.dispose(err);
+    };
+    child.once('exit', (code, signal) => fail(
+      new Error(`codex app-server exited (code=${code}, signal=${signal})`),
+    ));
+    child.on('error', fail);
+    child.stdin.on('error', fail);
 
     await this.request('initialize', {
       clientInfo: {
@@ -258,7 +274,7 @@ export class CodexAppServerClient {
 
     // 2. Server-initiated request (e.g., approval prompt) -> respond immediately so server never deadlocks
     if (hasId && hasMethod) {
-      this.handleServerRequest(msg.id as string | number, String(msg.method));
+      this.handleServerRequest(msg.id as string | number, String(msg.method), msg.params as Record<string, unknown>);
       return;
     }
 
@@ -272,19 +288,41 @@ export class CodexAppServerClient {
       const sink = this.activeTurns.get(threadId);
       if (!sink) return;
 
-      const { events, completed } = translateCodexAppServerNotification(method, params, sink);
-      for (const ev of events) {
-        sink.onEvent(ev);
+      // Notifications can arrive before the turn/start response, even in
+      // the same stdout chunk. Bind the authoritative id before dispatch.
+      if (!sink.turnId) {
+        (sink.early ??= []).push({ method, params });
+        return;
       }
-      if (completed) {
-        this.activeTurns.delete(threadId);
-        sink.onDone();
-      }
+      this.dispatch(sink, method, params);
     }
   }
 
-  private handleServerRequest(id: string | number, method: string): void {
-    const decision = this.currentMode === 'work' ? 'accept' : 'decline';
+  bindTurn(sink: ActiveTurnSink, turnId: string): void {
+    sink.turnId = turnId;
+    for (const event of sink.early ?? []) this.dispatch(sink, event.method, event.params);
+    sink.early = undefined;
+  }
+
+  private dispatch(sink: ActiveTurnSink, method: string, params: Record<string, unknown>): void {
+    const turn = params.turn as Record<string, unknown> | undefined;
+    const id = method === 'turn/completed' ? turn?.id : params.turnId;
+    if (this.activeTurns.get(sink.threadId) !== sink || id !== sink.turnId) return;
+    const { events, completed } = translateCodexAppServerNotification(method, params, sink);
+    for (const ev of events) sink.onEvent(ev);
+    if (completed) {
+      this.activeTurns.delete(sink.threadId);
+      sink.onDone();
+    }
+  }
+
+  private handleServerRequest(id: string | number, method: string, params?: Record<string, unknown>): void {
+    // A client serves multiple rooms. Never borrow another room's mode.
+    const legacy = method === 'execCommandApproval' || method === 'applyPatchApproval';
+    const threadId = legacy ? params?.conversationId : params?.threadId;
+    const sink = typeof threadId === 'string' ? this.activeTurns.get(threadId) : undefined;
+    const allowed = sink?.mode === 'work' && !!sink.turnId && (legacy || params?.turnId === sink.turnId);
+    const decision = allowed ? 'accept' : 'decline';
     log.debug('Auto-responding to codex app-server request', { method, decision });
 
     if (
@@ -295,11 +333,11 @@ export class CodexAppServerClient {
       return;
     }
 
-    if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+    if (legacy) {
       this.writeJson({
         jsonrpc: '2.0',
         id,
-        result: { decision: this.currentMode === 'work' ? 'approved' : 'denied' },
+        result: { decision: allowed ? 'approved' : 'denied' },
       });
       return;
     }
@@ -312,16 +350,26 @@ export class CodexAppServerClient {
   }
 
   async request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
-    if (!this.child || this.child.exitCode !== null) {
+    if (!this.child?.stdin.writable || this.child.exitCode !== null) {
       throw new Error('codex app-server process is not running');
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`codex app-server RPC timed out: ${method}`));
+      }, 30_000);
       this.pending.set(id, {
-        resolve: (v) => resolve(v as T),
-        reject,
+        resolve: (v) => { clearTimeout(timer); resolve(v as T); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
       });
-      this.writeJson({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.writeJson({ jsonrpc: '2.0', id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
@@ -351,7 +399,14 @@ export class CodexAppServerClient {
     this.activeTurns.delete(threadId);
   }
 
-  dispose(): void {
+  dispose(err = new Error('codex app-server disposed')): void {
+    for (const pending of this.pending.values()) pending.reject(err);
+    this.pending.clear();
+    for (const sink of this.activeTurns.values()) {
+      sink.onEvent({ type: 'error', text: err.message });
+      sink.onDone();
+    }
+    this.activeTurns.clear();
     this.rl?.close();
     this.rl = null;
     if (this.child && !this.child.killed && this.child.exitCode === null) {
@@ -377,8 +432,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     if (params.signal.aborted) return;
 
-    this.client.setCurrentMode(params.mode);
-    await this.client.ensureReady();
+    await waitForRpc(this.client.ensureReady(), params.signal);
+    if (params.signal.aborted) return;
 
     const sandboxMode = params.mode === 'discuss' ? 'read-only' : 'workspace-write';
     const sandboxPolicy =
@@ -394,15 +449,16 @@ export class CodexAppServerAdapter implements AgentAdapter {
 
     if (threadId && !this.client.isThreadLoaded(threadId)) {
       try {
-        await this.client.request('thread/resume', {
+        await waitForRpc(this.client.request('thread/resume', {
           threadId,
           cwd: params.cwd,
           model: effectiveModel,
           sandbox: sandboxMode,
           approvalPolicy: 'never',
-        });
+        }), params.signal);
         this.client.markThreadLoaded(threadId);
       } catch (err) {
+        if (params.signal.aborted) return;
         log.warn('thread/resume failed, starting fresh app-server thread', {
           threadId,
           error: err instanceof Error ? err.message : String(err),
@@ -412,13 +468,13 @@ export class CodexAppServerAdapter implements AgentAdapter {
     }
 
     if (!threadId) {
-      const started = await this.client.request<{ thread: { id: string } }>('thread/start', {
+      const started = await waitForRpc(this.client.request<{ thread: { id: string } }>('thread/start', {
         cwd: params.cwd,
         model: effectiveModel,
         sandbox: sandboxMode,
         approvalPolicy: 'never',
         ephemeral: false,
-      });
+      }), params.signal);
       threadId = started.thread.id;
       this.client.markThreadLoaded(threadId);
       yield { type: 'session', sessionId: threadId };
@@ -449,6 +505,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
 
     const sink: ActiveTurnSink = {
       threadId,
+      mode: params.mode,
       accumulated: '',
       onEvent: pushEvent,
       onDone: () => {
@@ -478,7 +535,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     params.signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      const turnResp = await this.client.request<{ turn: { id: string } }>('turn/start', {
+      const starting = this.client.request<{ turn: { id: string } }>('turn/start', {
         threadId,
         input,
         cwd: params.cwd,
@@ -487,13 +544,21 @@ export class CodexAppServerAdapter implements AgentAdapter {
         approvalPolicy: 'never',
         sandboxPolicy,
       });
-      turnId = turnResp.turn.id;
-      sink.turnId = turnId;
-
-      if (params.signal.aborted) {
-        void this.client.request('turn/interrupt', { threadId, turnId }).catch(() => {});
+      // A cancelled start may still be accepted by the server. Interrupt
+      // it as soon as its id is known, without blocking the next message.
+      const started = starting.then(({ turn }) => {
+        turnId = turn.id;
+        if (params.signal.aborted) onAbort();
+        else this.client.bindTurn(sink, turn.id);
+      });
+      try {
+        await waitForRpc(started, params.signal);
+      } catch (err) {
+        // Never replay a possibly accepted turn through the exec fallback.
+        if (!params.signal.aborted) yield { type: 'error', text: String(err) };
         return;
       }
+      if (params.signal.aborted) return;
 
       while (true) {
         while (queue.length > 0) {

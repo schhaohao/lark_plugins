@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { MockAdapter, type MockResponder } from '../src/adapters/mock.js';
+import { FeishuGateway } from '../src/feishu/gateway.js';
+import { TelegramGateway } from '../src/telegram/gateway.js';
+import { TelegramMessageStreamer } from '../src/telegram/streamer.js';
 import { FeishuCardStreamer } from '../src/feishu/card-streamer.js';
 import { FloorController } from '../src/floor-controller.js';
 import { HubStore } from '../src/store.js';
@@ -1158,4 +1161,126 @@ test('parallel direct mentions reserve reply slots and retain undispatched reque
   await controller.waitForIdle(chatId);
   assert.equal(calls.at(-1), 'agy');
   assert.equal(store.handoffs.list(chatId).length, 0);
+});
+
+test('a failed cap notice is handled even without waitForIdle, and the queue recovers', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const transport = new MemoryTransport();
+  const attempted = Promise.withResolvers<void>();
+  transport.sendNotice = async () => {
+    attempted.resolve();
+    throw new Error('simulated channel failure');
+  };
+  const controller = new FloorController(makeTestConfig(1), store, makeAdapters(() => 'ok', 0), transport);
+  const chatId = 'notice';
+  await controller.handleBossMessage({ chatId, text: 'first' });
+  await attempted.promise;
+  // Let Node detect any unhandled rejection before scheduling another drain.
+  await new Promise(resolve => setImmediate(resolve));
+  await controller.handleBossMessage({ chatId, text: '@Claude next' });
+  await controller.waitForIdle(chatId);
+  assert.equal(transport.messages.length, 2);
+});
+
+for (const channel of ['Telegram', 'Feishu']) {
+  const chatId = channel === 'Telegram' ? 'tg:-123' : 'oc_a';
+
+  test(channel + ' drops a slow attachment and sibling redelivery after /stop', async t => {
+    const config = makeTestConfig();
+    config.telegram.bossUserIds = [42];
+    const store = new HubStore(':memory:');
+    t.after(() => store.close());
+    const transport = new MemoryTransport();
+    const controller = new FloorController(config, store, makeAdapters(() => 'obsolete', 0), transport);
+    const tg = new TelegramGateway(config, store);
+    const fs = new FeishuGateway(config, store);
+    for (const gateway of [tg, fs]) gateway.setBossMessageHandler(input => controller.handleBossMessage(input));
+    const gate = Promise.withResolvers<[]>();
+    let downloads = 0;
+    const download = async () => ++downloads === 1 ? gate.promise : [] as [];
+    tg['downloadAttachments'] = download;
+    fs['downloadMessageAttachments'] = download;
+    const send = (id: number, text: string, bot = 'claude') => channel === 'Telegram'
+      ? tg['handleIncomingMessage'](bot, {
+        from: { id: 42 }, chat: { id: -123 }, message_id: id, text, photo: id === 1 ? [{}] : undefined,
+      } as never)
+      : fs['handleIncomingEvent'](bot, {
+        sender: { sender_type: 'user', sender_id: { open_id: 'ou_boss' } },
+        message: {
+          message_id: String(id), chat_id: chatId, message_type: id === 1 ? 'post' : 'text',
+          content: JSON.stringify(id === 1 ? { title: text, content: [[{ tag: 'img', image_key: 'img' }]] } : { text }),
+        },
+      });
+    const first = send(1, 'old');
+    assert.equal(downloads, 1);
+    await send(2, '/stop');
+    await send(1, 'old', 'codex');
+    gate.resolve([]);
+    await first;
+    await controller.waitForIdle(chatId);
+    assert.equal(store.getRoomState(chatId)?.paused, true);
+    assert.equal(store.getLatestMessageId(chatId), 0);
+    assert.deepEqual(transport.messages.map(m => m.kind), ['notice']);
+  });
+
+  test(channel + ' checks for /stop between final chunks', async t => {
+    const config = makeTestConfig();
+    const store = new HubStore(':memory:');
+    t.after(() => store.close());
+    const transport = new MemoryTransport();
+    const reply = 'a'.repeat(4000) + '\n' + 'b'.repeat(1000);
+    const controller = new FloorController(config, store, makeAdapters(() => reply, 0), transport);
+    let created = 0;
+    const stop = async () => {
+      await controller.handleBossMessage({ chatId, text: '/stop' });
+      return { code: 0 };
+    };
+    transport.startTurnStream = async () => {
+      const common = { bot: config.bots.claude, allBots: config.bots, throttleMs: 5000 };
+      const stream = channel === 'Telegram'
+        ? new TelegramMessageStreamer({
+          ...common, roomId: chatId, maxMessageChars: 4000,
+          api: { sendMessage: async () => ({ message_id: ++created }), editMessageText: stop, deleteMessage: async () => {} },
+        })
+        : new FeishuCardStreamer({
+          ...common, chatId, bossName: '老板', maxCardBytes: 4000,
+          client: { im: { v1: { message: {
+            create: async () => ({ code: 0, data: { message_id: String(++created) } }), patch: stop,
+          } } } } as never,
+        });
+      await stream.init();
+      return stream;
+    };
+    await controller.handleBossMessage({ chatId, text: '@Claude reply' });
+    await controller.waitForIdle(chatId);
+    assert.equal(store.getRoomState(chatId)?.paused, true);
+    assert.equal(created, 1);
+    assert.equal(store.getRecentMessages(chatId).length, 1);
+  });
+}
+
+test('Telegram ignores foreign commands and uses its own primary for notices and summaries', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  config.telegram.primaryListener = 'claude';
+  config.bots.claude.telegramUsername = 'test_claude_bot';
+  const transport = new MemoryTransport();
+  const controller = new FloorController(config, store, makeAdapters(() => 'ok', 0), transport);
+  const tg = new TelegramGateway(config, store);
+  tg.setBossMessageHandler(input => controller.handleBossMessage(input));
+  const chatId = 'tg:-123';
+  await controller.handleBossMessage({ chatId, text: '@AGY first' });
+  await controller.waitForIdle(chatId);
+  const send = (id: number, text: string) => tg['handleIncomingMessage']('claude', {
+    from: { id: 42 }, chat: { id: -123 }, message_id: id, text,
+    entities: [{ type: 'bot_command', offset: 0, length: text.length }],
+  } as never);
+  await send(2, '/new@unrelated_bot');
+  assert.deepEqual(store.getRequestAnchors(chatId), [1]);
+  await send(3, '/status@test_claude_bot');
+  await send(4, '/summary');
+  await controller.waitForIdle(chatId);
+  assert.deepEqual(transport.messages.map(m => m.botId), ['agy', 'claude', 'claude']);
 });

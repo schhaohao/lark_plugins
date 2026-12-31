@@ -36,6 +36,9 @@ import { isGitRepository, WorktreeManager } from './worktree.js';
 const log = createLogger('floor-controller');
 
 interface ChatRuntime {
+  downloads: Map<number, string>;
+  received: number;
+  supersededThrough: number;
   queue: TurnRequest[];
   autoTurnCount: number;
   running: boolean;
@@ -77,8 +80,10 @@ export class FloorController {
     return valid.length > 0 ? valid : this.getAllEnabledBotIds();
   }
 
-  private getPrimaryBotId(): BotId {
-    const preferred = this.config.feishu.primaryListener;
+  private getPrimaryBotId(chatId: string): BotId {
+    const preferred = chatId.startsWith('tg:')
+      ? this.config.telegram.primaryListener
+      : this.config.feishu.primaryListener;
     if (this.config.bots[preferred]?.enabled) return preferred;
     return this.getAllEnabledBotIds()[0] ?? Object.keys(this.config.bots)[0];
   }
@@ -111,6 +116,9 @@ export class FloorController {
     let rt = this.runtimes.get(chatId);
     if (!rt) {
       rt = {
+        downloads: new Map(),
+        received: 0,
+        supersededThrough: 0,
         queue: [],
         autoTurnCount: 0,
         running: false,
@@ -140,8 +148,19 @@ export class FloorController {
     }
   }
 
-  private abortActiveTurns(rt: ChatRuntime): void {
+  private abortActiveTurns(rt: ChatRuntime, through = rt.received): void {
+    // A command invalidates all outstanding downloads. An ordinary message
+    // only supersedes earlier arrivals, even if their downloads finish later.
+    rt.supersededThrough = Math.max(rt.supersededThrough, through);
     for (const controller of rt.activeTurns.values()) controller.abort();
+    // Sibling bot connections may receive a duplicate before the original
+    // download returns. Retire its event key as soon as it is superseded.
+    for (const [arrival, key] of rt.downloads) {
+      if (arrival <= through) {
+        this.store.markEventProcessed(key);
+        rt.downloads.delete(arrival);
+      }
+    }
   }
 
   stopAll(): void {
@@ -154,18 +173,28 @@ export class FloorController {
   async handleBossMessage(input: BossMessageInput): Promise<void> {
     const { chatId } = input;
     const text = input.text.trim();
-    const attachments = input.attachments ?? [];
+    const rt = this.getRuntime(chatId);
+    const arrival = ++rt.received;
+    let attachments = input.attachments ?? [];
+    if (input.downloadAttachments) {
+      if (input.eventKey) rt.downloads.set(arrival, input.eventKey);
+      try {
+        attachments = await input.downloadAttachments();
+      } finally {
+        rt.downloads.delete(arrival);
+      }
+      if (arrival <= rt.supersededThrough) return;
+    }
     if (!text && attachments.length === 0) return;
 
     const state = this.ensureRoomState(chatId);
-    const rt = this.getRuntime(chatId);
 
     // Business event deduplication commits with the request and its handoffs.
     const control = /^(?:\/|继续$|总结$|暂停$|闭嘴$|停$)/.test(text);
     if (control && input.eventKey && !this.store.markEventProcessed(input.eventKey)) return;
     if (control) {
       const handledCommand = await this.tryHandleCommand(chatId, text, input.messageId);
-      if (handledCommand) return;
+      if (handledCommand || arrival <= rt.supersededThrough) return;
     }
 
     const addressed = this.parseRequests(text, input.explicitMentions)
@@ -198,7 +227,7 @@ export class FloorController {
     const nextEpoch = user.epochId;
     rt.lastBossMessageId = input.messageId;
     rt.autoTurnCount = 0;
-    this.abortActiveTurns(rt);
+    this.abortActiveTurns(rt, arrival);
 
     // Explicit mentions include bench agents.
     const targets =
@@ -217,7 +246,7 @@ export class FloorController {
     });
 
     if (!targets.some(id => this.config.bots[id]?.enabled && this.adapters[id])) {
-      await this.transport.sendNotice(chatId, this.getPrimaryBotId(), '所选 Agent 不可用，请用 /pending 查看待办。');
+      await this.transport.sendNotice(chatId, this.getPrimaryBotId(chatId), '所选 Agent 不可用，请用 /pending 查看待办。');
       return;
     }
     this.scheduleDrain(chatId, nextEpoch);
@@ -229,7 +258,7 @@ export class FloorController {
     replyToMessageId?: string,
   ): Promise<boolean> {
     const lower = text.toLowerCase();
-    const primaryBot = this.getPrimaryBotId();
+    const primaryBot = this.getPrimaryBotId(chatId);
     const rt = this.getRuntime(chatId);
     const state = this.ensureRoomState(chatId);
 
@@ -889,10 +918,11 @@ export class FloorController {
   private scheduleDrain(chatId: string, epochId: number): void {
     const rt = this.getRuntime(chatId);
     const prev = rt.drainPromise ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(() => this.drainQueue(chatId, epochId));
-    rt.drainPromise = next;
+    // Online gateways do not await waitForIdle. Observe this rejection now,
+    // even when no later message ever arrives to chain another drain.
+    rt.drainPromise = prev
+      .then(() => this.drainQueue(chatId, epochId))
+      .catch(error => log.error('Room queue failed', { chatId, epochId, error: String(error) }));
   }
 
   private async drainQueue(chatId: string, epochId: number): Promise<void> {
@@ -916,14 +946,14 @@ export class FloorController {
 
         if (++attempts > Math.max(12, state.maxAutoTurns * 3)) {
           rt.queue = [];
-          await this.transport.sendNotice(chatId, this.getPrimaryBotId(), '已达到本轮调用上限，待办已保留。使用 /pending 查看。');
+          await this.transport.sendNotice(chatId, this.getPrimaryBotId(chatId), '已达到本轮调用上限，待办已保留。使用 /pending 查看。');
           return;
         }
         if (rt.autoTurnCount >= state.maxAutoTurns) {
           rt.queue = [];
           await this.transport.sendNotice(
             chatId,
-            this.getPrimaryBotId(),
+            this.getPrimaryBotId(chatId),
             `已自主讨论 **${state.maxAutoTurns} 轮**，先暂停等 ${this.config.room.bossName} 定夺。回复 \`继续\` 可继续讨论，\`总结\` 可汇总结论，或直接下达下一步指令。`,
             { replyToMessageId: rt.lastBossMessageId, title: '讨论已自动收口' },
           );
@@ -1095,11 +1125,15 @@ export class FloorController {
       revision: tools.revision, turn: turnId, trace,
     }) : undefined;
 
+    // A model timeout still needs a failure notice. A room interruption
+    // cancels both the model and any remaining publication work.
+    const timeout = new AbortController();
+    const modelSignal = AbortSignal.any([abortController.signal, timeout.signal]);
     let timedOut = false;
     const timeoutHandle = setTimeout(() => {
       timedOut = true;
       log.warn('Agent turn timed out', { chatId, botId, timeoutMs: bot.timeoutMs });
-      abortController.abort();
+      timeout.abort();
     }, bot.timeoutMs);
 
     const streamRef: { current: TurnStreamHandle | null } = { current: null };
@@ -1137,7 +1171,7 @@ export class FloorController {
         try { bridge = await openBridge(history); }
         catch { log.warn('History bridge unavailable, using selected messages only', { botId }); }
       }
-      if (abortController.signal.aborted || isStale()) return;
+      if (modelSignal.aborted || isStale()) return;
       for await (const event of historyTurn(adapter, {
         history: native ? history : undefined,
         historyMcp: bridge?.config,
@@ -1149,9 +1183,9 @@ export class FloorController {
         model: effectiveModel,
         reasoningEffort: effectiveEffort,
         attachments: unseenAttachments,
-        signal: abortController.signal,
+        signal: modelSignal,
       }, fallback ? history : undefined)) {
-        if (this.ensureRoomState(chatId).epochId !== epochId || abortController.signal.aborted) {
+        if (this.ensureRoomState(chatId).epochId !== epochId || modelSignal.aborted) {
           break;
         }
 
@@ -1160,13 +1194,13 @@ export class FloorController {
         } else if (event.type === 'tool_start' && event.toolName) {
           const handle = await ensureStream(`正在调用工具：${event.toolName}`);
           const preview = accumulated || `_正在查看项目 \`${state.cwd}\` · 调用 \`${event.toolName}\`…_`;
-          if (isStale() || abortController.signal.aborted) break;
+          if (isStale() || modelSignal.aborted) break;
           await handle.update(preview, `工具：${event.toolName}`);
         } else if (event.type === 'delta' && event.text) {
           accumulated += event.text;
           if (!mightStillBePassPrefix(accumulated)) {
             const handle = await ensureStream('正在回复…');
-            if (isStale() || abortController.signal.aborted) break;
+            if (isStale() || modelSignal.aborted) break;
             await handle.update(accumulated, '正在输出…');
           }
         } else if (event.type === 'final' && event.text !== undefined) {
@@ -1176,7 +1210,7 @@ export class FloorController {
         }
       }
     } catch (err) {
-      if (!abortController.signal.aborted) {
+      if (!modelSignal.aborted) {
         noteFailure(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -1184,7 +1218,7 @@ export class FloorController {
       clearTimeout(timeoutHandle);
     }
 
-    const cancelled = () => isStale() || (abortController.signal.aborted && !timedOut);
+    const cancelled = () => isStale() || abortController.signal.aborted;
     if (cancelled()) {
       await streamRef.current?.cancel('（本轮已中止）');
       return;
@@ -1206,7 +1240,7 @@ export class FloorController {
         const pending = delivery.handoffIds?.length
           ? `\n\n待办已保留。请先核对执行结果，恢复后使用 ${delivery.handoffIds.map(id => '`/resume H' + id + '`').join('、')} 重试。`
           : '\n\n请先核对执行结果，排除问题后再发送请求。';
-        await handle.finish(`${reason}，未确认本轮请求。${explanation}${pending}`, '未完成');
+        await handle.finish(`${reason}，未确认本轮请求。${explanation}${pending}`, '未完成', abortController.signal);
       } catch (err) {
         log.error('Could not display failed turn', { chatId, botId, error: String(err) });
       }
@@ -1234,9 +1268,10 @@ export class FloorController {
       const handle = await ensureStream('回复完成');
       if (cancelled()) return handle.cancel();
       this.store.handoffs.publishing(turnId, resolvedText, handle.externalId);
-      sentFeishuMessageId = await handle.finish(resolvedText, '已回复');
+      sentFeishuMessageId = await handle.finish(resolvedText, '已回复', abortController.signal);
     } catch (err) {
-      if (!cancelled()) this.store.transaction(() => {
+      if (cancelled()) return;
+      this.store.transaction(() => {
         this.store.handoffs.finish(turnId, 'publish_failed');
         this.store.recordDelivery(chatId, botId, { ...delivery, outcome: 'publish_failed' });
       });

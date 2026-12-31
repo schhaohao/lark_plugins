@@ -54,7 +54,7 @@ export function parseTelegramIncomingMessage(
     reply_to_message?: { from?: { is_bot?: boolean; username?: string } };
   },
   bots: Record<BotId, BotConfig>,
-): { text: string; explicitMentions: BotId[] } {
+): { text: string; explicitMentions: BotId[]; ignore?: boolean } {
   const rawText = msg.text ?? msg.caption ?? '';
   const entities = msg.text ? (msg.entities ?? []) : (msg.caption_entities ?? []);
 
@@ -88,10 +88,13 @@ export function parseTelegramIncomingMessage(
         const cmdPart = slice.slice(0, atIdx);
         const uname = slice.slice(atIdx + 1).toLowerCase();
         const matched = byUsername.get(uname);
+        if (!matched && !rawText.slice(0, ent.offset).trim()) {
+          return { text: rawText, explicitMentions: [], ignore: true };
+        }
         if (matched) {
           addMention(matched.id);
+          normalizedText = normalizedText.replace(slice, cmdPart);
         }
-        normalizedText = normalizedText.replace(slice, cmdPart);
       }
     }
   }
@@ -269,17 +272,16 @@ export class TelegramGateway implements MessageTransport {
         return;
       }
 
-      const { text, explicitMentions } = parseTelegramIncomingMessage(msg, this.config.bots);
-      const attachments = await this.downloadAttachments(receivedByBotId, roomId, msg);
-
-      if (!text && attachments.length === 0) return;
+      const { text, explicitMentions, ignore } = parseTelegramIncomingMessage(msg, this.config.bots);
+      const hasAttachments = Boolean(msg.photo?.length || msg.document);
+      if (ignore || (!text && !hasAttachments)) return;
 
       log.info('Received Boss message from Telegram', {
         roomId,
         messageId: msg.message_id,
         receivedByBotId,
         explicitMentions,
-        attachments: attachments.length,
+        hasAttachments,
         preview: text.slice(0, 80),
       });
 
@@ -293,7 +295,8 @@ export class TelegramGateway implements MessageTransport {
           senderName: this.config.room.bossName,
           text,
           explicitMentions,
-          attachments,
+          downloadAttachments: hasAttachments
+            ? () => this.downloadAttachments(receivedByBotId, roomId, msg) : undefined,
         });
       }
     } catch (err) {

@@ -206,7 +206,7 @@ export class FeishuCardStreamer implements TurnStreamHandle {
     }
   }
 
-  async finish(finalMarkdown: string, status = '已回复'): Promise<string | undefined> {
+  async finish(finalMarkdown: string, status = '已回复', signal?: AbortSignal): Promise<string | undefined> {
     if (this.closed) return this.messageId;
     this.closed = true;
     this.clearTimer();
@@ -221,11 +221,12 @@ export class FeishuCardStreamer implements TurnStreamHandle {
 
     this.latestMarkdown = chunks[0];
     this.latestStatus = status;
-    this.enqueuePatch(true);
+    this.enqueuePatch(true, signal);
     await this.writeChain;
 
     // If output exceeds Feishu card byte limit, send continuation cards
     for (let i = 1; i < chunks.length; i++) {
+      if (signal?.aborted) break;
       const partCard = buildInteractiveCard({
         title: `${this.opts.bot.displayName}（续 ${i + 1}/${chunks.length}）`,
         template: this.opts.bot.cardTemplate,
@@ -307,13 +308,13 @@ export class FeishuCardStreamer implements TurnStreamHandle {
     }
   }
 
-  private enqueuePatch(isFinal: boolean): void {
+  private enqueuePatch(isFinal: boolean, signal?: AbortSignal): void {
     const snapshotText = this.latestMarkdown;
     const snapshotStatus = this.latestStatus;
 
     this.writeChain = this.writeChain
       .then(async () => {
-        if (!this.messageId) return;
+        if (!this.messageId || signal?.aborted || (!isFinal && this.closed)) return;
         const rendered = isFinal
           ? snapshotText
           : renderFeishuCardMentions(

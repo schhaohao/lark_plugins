@@ -182,7 +182,7 @@ export interface AgentAdapter {
 export interface TurnStreamHandle {
   readonly externalId?: string;
   update(markdown: string, status?: string): Promise<void>;
-  finish(finalMarkdown: string, status?: string): Promise<string | undefined>;
+  finish(finalMarkdown: string, status?: string, signal?: AbortSignal): Promise<string | undefined>;
   cancel(reason?: string): Promise<void>;
 }
 
@@ -209,5 +209,7 @@ export interface BossMessageInput {
   senderName?: string;
   text: string;
   explicitMentions?: BotId[];
+  /** Deferred so the scheduler can order arrivals before any network I/O. */
+  downloadAttachments?: () => Promise<Attachment[]>;
   attachments?: Attachment[];
 }

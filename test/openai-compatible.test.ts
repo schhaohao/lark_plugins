@@ -201,3 +201,30 @@ test('incomplete SSE must not enter recoverable private history or generate boar
   assert.match(requests[2], /first input/);
   assert.doesNotMatch(requests[2], /bad input|interrupted/);
 });
+
+test('history trimming keeps whole turns and never orphans tool results', async () => {
+  let calls = 0;
+  const adapter = new OpenAICompatibleAdapter(makeOpenAIBotConfig(), async (_, opts) => {
+    const { messages } = JSON.parse(String(opts?.body));
+    assert.equal(messages[0].role, 'system');
+    assert.equal(messages[1].role, 'user');
+    assert.ok(messages.length <= 41);
+    const ids = new Set<string>();
+    for (const message of messages) {
+      for (const call of message.tool_calls ?? []) ids.add(call.id);
+      if (message.role === 'tool') assert.ok(ids.delete(message.tool_call_id));
+    }
+    const message = ++calls % 2 ? {
+      tool_calls: [{ id: 'call-' + calls, type: 'function', function: { name: 'get_board', arguments: '{}' } }],
+    } : { content: 'ok' };
+    return Response.json({ choices: [{ message }] });
+  });
+  for (let i = 0; i < 15; i++) {
+    const events = await Array.fromAsync(adapter.runTurn({
+      sessionId: 'session', systemPrompt: 'system', prompt: 'test', mode: 'discuss',
+      cwd: process.cwd(), signal: new AbortController().signal, history: { call: () => '[]' } as never,
+    }));
+    assert.deepEqual(events.at(-1), { type: 'final', text: 'ok' });
+  }
+  assert.equal(calls, 30);
+});

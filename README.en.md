@@ -60,6 +60,8 @@ Restrict authorized users and chats. Empty `room.allowedChatIds` and `telegram.a
 > [!IMPORTANT]
 > Start in `discuss` mode with a low-privilege account. Actual access depends on the driver and OS permissions. Check your working directory, secrets and uncommitted changes before switching to `/mode work`. After `/worktree on`, verify paths with `/worktree status`. Setup failures can fall back to a shared directory. In work mode, parallel mentions can edit the same directory. Enable and verify worktree isolation. Concurrent turns in a shared directory skip automatic per-agent Git evidence. Stopping a turn does not undo actions already taken.
 
+**Upgrading existing worktrees?** Check the old paths with `git worktree list`. Room and agent IDs longer than 32 characters or containing characters outside `[a-z0-9_-]` now get a hash suffix to prevent branch collisions. Existing directories and branches stay in place. Uncommitted changes do not move automatically. Check the new paths with `/worktree status` before resuming work.
+
 ## How handoffs work
 
 **Who speaks next?** Default speakers take turns in order. Mention `@Codex` to call on a specific agent, including one outside the default lineup. Mention multiple agents (e.g. `@Claude @Codex`) to run them concurrently within the turn limit, using the same published-message snapshot. Peer handoffs run after that wave finishes. Agents can tag a teammate or reply with `[PASS]` to stay silent. By default the Hub pauses after five autonomous turns. A new user message interrupts the current round and invalidates stale output.
