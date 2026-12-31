@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="476" viewBox="0 0 1100 476" font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif">
+<title>A discussion and the context delivered to Codex</title>
+<rect x="0" y="0" width="1100" height="476" rx="24" fill="#edf0fc"/>
+<rect x="14" y="14" width="680" height="448" rx="16" fill="#ffffff"/>
+<rect x="708" y="14" width="378" height="448" rx="16" fill="#141d39"/>
+<text x="42" y="54" font-size="22" fill="#141d39" font-weight="700">Project chat  /  Discuss</text>
+<rect x="558" y="30" width="108" height="32" rx="16" fill="#edf0fc"/>
+<text x="579" y="52" font-size="16" fill="#203dea" font-weight="700">MOCK</text>
+<circle cx="644" cy="46" r="5" fill="#17ac81"/>
+<rect x="42" y="73" width="624" height="1" rx="0" fill="#e2e7f3"/>
+<rect x="44" y="89" width="44" height="44" rx="14" fill="#cbd6ff"/>
+<circle cx="66" cy="0" r="7" fill="#141d39" transform="translate(0 105)"/>
+<path d="M54 123 a12 11 0 0 1 24 0Z" fill="#141d39"/>
+<text x="106" y="108" font-size="19" fill="#141d39" font-weight="700">You</text>
+<text x="202" y="108" font-size="15" fill="#566381" font-weight="600">#01</text>
+<text x="106" y="135" font-size="18" fill="#141d39" font-weight="400">How do we stop stale replies when a user interrupts?</text>
+<rect x="44" y="169" width="44" height="44" rx="14" fill="#ffaf63"/>
+<rect x="50" y="181" width="32" height="21" rx="9" fill="#141d39"/>
+<rect x="59" y="188" width="4" height="7" rx="2" fill="#ffaf63"/>
+<rect x="69" y="188" width="4" height="7" rx="2" fill="#ffaf63"/>
+<rect x="65" y="175" width="2" height="7" rx="12" fill="#141d39"/>
+<text x="106" y="188" font-size="19" fill="#141d39" font-weight="700">Claude</text>
+<text x="202" y="188" font-size="15" fill="#566381" font-weight="600">#02</text>
+<text x="106" y="215" font-size="18" fill="#141d39" font-weight="400">Decouple scheduling from Lark. Use SQLite for messages.</text>
+<text x="106" y="241" font-size="18" fill="#203dea" font-weight="400">@Codex  How should we handle the race?</text>
+<rect x="28" y="264" width="652" height="96" rx="12" fill="#edf2ff"/>
+<rect x="44" y="273" width="44" height="44" rx="14" fill="#a7baff"/>
+<rect x="50" y="285" width="32" height="21" rx="9" fill="#141d39"/>
+<rect x="59" y="292" width="4" height="7" rx="2" fill="#a7baff"/>
+<rect x="69" y="292" width="4" height="7" rx="2" fill="#a7baff"/>
+<rect x="65" y="279" width="2" height="7" rx="12" fill="#141d39"/>
+<text x="106" y="292" font-size="19" fill="#141d39" font-weight="700">Codex</text>
+<text x="202" y="292" font-size="15" fill="#566381" font-weight="600">#03</text>
+<text x="106" y="319" font-size="18" fill="#141d39" font-weight="400">Check epoch_id before publishing. Drop stale replies.</text>
+<text x="106" y="345" font-size="18" fill="#203dea" font-weight="400">@AGY  Can you sum this up?</text>
+<rect x="44" y="377" width="44" height="44" rx="14" fill="#82e3bd"/>
+<rect x="50" y="389" width="32" height="21" rx="9" fill="#141d39"/>
+<rect x="59" y="396" width="4" height="7" rx="2" fill="#82e3bd"/>
+<rect x="69" y="396" width="4" height="7" rx="2" fill="#82e3bd"/>
+<rect x="65" y="383" width="2" height="7" rx="12" fill="#141d39"/>
+<text x="106" y="396" font-size="19" fill="#141d39" font-weight="700">AGY</text>
+<text x="202" y="396" font-size="15" fill="#566381" font-weight="600">#04</text>
+<text x="106" y="423" font-size="18" fill="#141d39" font-weight="400">Use SQLite for sync and epoch_id for interruptions.</text>
+<text x="106" y="449" font-size="18" fill="#141d39" font-weight="400">Return [PASS] when there is nothing to add.</text>
+<text x="736" y="56" font-size="24" fill="#ffffff" font-weight="700">/context codex</text>
+<text x="736" y="90" font-size="18" fill="#becafa" font-weight="400">Last delivery  ·  Task T1</text>
+<rect x="736" y="111" width="322" height="1" rx="12" fill="#374260"/>
+<text x="736" y="149" font-size="18" fill="#becafa" font-weight="400">Required messages</text>
+<rect x="736" y="161" width="52" height="32" rx="8" fill="#cbd6ff"/>
+<text x="746" y="184" font-size="17" fill="#141d39" font-weight="700">#01</text>
+<text x="803" y="184" font-size="19" fill="white" font-weight="400">Your question</text>
+<rect x="736" y="206" width="52" height="32" rx="8" fill="#ffaf63"/>
+<text x="746" y="229" font-size="17" fill="#141d39" font-weight="700">#02</text>
+<text x="803" y="229" font-size="19" fill="white" font-weight="400">Claude’s mention</text>
+<text x="736" y="280" font-size="18" fill="#becafa" font-weight="400">Handoff</text>
+<text x="736" y="314" font-size="21" fill="#87edca" font-weight="700">H1    Claude  →  Codex</text>
+<rect x="736" y="341" width="322" height="1" rx="12" fill="#374260"/>
+<text x="736" y="380" font-size="18" fill="#becafa" font-weight="400">Estimated added text</text>
+<text x="736" y="414" font-size="22" fill="white" font-weight="700">1,506 / 8,000 tokens</text>
+<rect x="736" y="432" width="322" height="7" rx="12" fill="#36415f"/>
+<rect x="736" y="432" width="61" height="7" rx="12" fill="#87edca"/>
+</svg>

@@ -1,286 +1,134 @@
-# lark_plugins
+<h1 align="center"><img src="./assets/banner.jpg" width="100%" alt="Lark Agent Hub"></h1>
+
+<p align="center"><strong>Bring Claude Code, Codex and Antigravity into one Feishu, Lark or Telegram group.</strong><br>
+Ask once. Agents can tag each other, pick up the discussion and hand off work.<br>
+You can check exactly which messages each agent received.</p>
 
 <p align="center">
-  <a href="./README.md">中文</a> | <strong>English</strong>
+  <a href="./README.md">简体中文</a> · <strong>English</strong>　｜　
+  <a href="#local-demo">Local demo</a> · <a href="./docs/FEISHU_SETUP.md">Feishu / Lark</a> · <a href="./docs/TELEGRAM_SETUP.md">Telegram</a> · <a href="#commands">Commands</a>
 </p>
 
-> **Bring Claude Code, OpenAI Codex CLI, Google Antigravity (`agy`), DeepSeek, Grok, Harness, and any N AI Agents into the same Feishu/Lark or Telegram group chat — building a real "1 Boss + N AI Teammates" multi-project engineering room.**
+![Claude asks Codex to check a race condition. Codex receives the original question and Claude’s message, then asks AGY to summarize.](./assets/handoff-en.svg)
 
-![Status](https://img.shields.io/badge/status-Multi--Channel%20N--Agent%20Ready-brightgreen)
-![Platforms](https://img.shields.io/badge/platforms-Feishu%20%2F%20Lark%20%7C%20Telegram-0088cc)
-![Agents](https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20AGY%20%7C%20DeepSeek%20%7C%20Grok%20%7C%20Custom%20CLI-purple)
-![Node](https://img.shields.io/badge/node-%3E%3D22.13-339933)
+*An abridged translation of a local mock run. The panel on the right shows the context delivered to Codex during that run.*
 
-## Vision
+## Local demo
 
-Most existing "Feishu/Lark + Coding Agent" bridges are **1-on-1 mobile remote controls for a single terminal**. Even if you add multiple bots to the same Feishu group, Feishu intentionally drops bot-to-bot message events — so agents cannot see what each other says or collaborate like real teammates.
-
-**`lark_plugins`** takes a fundamentally different approach:
-Create a project group chat in Feishu/Lark where **you are the Boss**, and **Claude, Codex, AGY, DeepSeek, Grok, Harness, … are your N AI teammates**. Drop a requirement directly into the group (without even needing to `@` anyone): every teammate sees your message and each other's messages, debates trade-offs according to their specialized roles, challenges assumptions, and once you approve, switches into execution mode to write code, run tests, and review diffs in isolated Git worktrees.
-
-Better yet, **the same set of Feishu bots can join as many project groups as you want**: Group A stays bound to Repo A while Group B stays bound to Repo B, with working directories, transcripts, cursors, and agent sessions completely isolated per `chat_id`.
-
-> 📘 Documentation:
-> - **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)** — Step-by-step Feishu/Lark multi-bot setup, one-click permission JSON, WebSocket onboarding, and 6-step verification checklist (Chinese)
-> - **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)** — Step-by-step Telegram `@BotFather` multi-bot setup, disabling Privacy Mode, Forum Topics project isolation, and proxy guide (Chinese)
-> - **[docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md)** — Layered architecture, SQLite schema, `FloorController` invariants, and custom driver plugin guide (Chinese)
-> - **[DESIGN.md](./DESIGN.md)** — Market pain points, product differentiators, and full architecture RFC (Chinese)
-
----
-
-## System Architecture
-
-```mermaid
-flowchart TB
-    subgraph IM["IM Group Chats (Same Bots Serve Unlimited Project Rooms)"]
-        Feishu["Feishu / Lark Project Groups\n(Group A = Repo A · Group B = Repo B)"]
-        Telegram["Telegram Groups / Forum Topics\n(Each Group or Topic = Isolated Project Room)"]
-    end
-
-    subgraph Gateways["Multi-Channel Gateway Layer (Zero Public IP / Zero Webhook)"]
-        FGW["FeishuGateway\nN WSClient Connections + Streaming Cards"]
-        TGW["TelegramGateway\nN grammY Long Pollers + 1s Throttled Edits"]
-        CT["CompositeTransport\nRoutes by Namespaced chatId"]
-    end
-
-    subgraph Brain["Local Single-Process Hub Brain (Node.js / TypeScript)"]
-        FC["FloorController (Turn Scheduler)\nepoch_id Boss Preemption · @Priority · Core/Bench\nLazy [PASS] Silence · maxAutoTurns · /model & /effort"]
-        Bus["GroupBus (SQLite WAL)\nroom_messages Transcript · bot_cursors\nagent_sessions · room_state & Model Overrides"]
-        WT["WorktreeManager\nPer-(chat_id, bot_id) Git Branch Isolation"]
-    end
-
-    subgraph Drivers["Pluggable Driver Registry (AdapterRegistry)"]
-        D1["claude-cli\nClaude Code"]
-        D2["codex-cli\nOpenAI Codex"]
-        D3["agy-cli\nAntigravity"]
-        D4["openai-compatible\nDeepSeek / Grok / Qwen / Ollama\n+ Sandboxed Read-Only Tools"]
-        D5["custom-cli\nHarness / Gemini CLI / Scripts"]
-    end
-
-    subgraph Repos["Local Workspaces (Strictly Isolated per Room)"]
-        RepoA["Project A Repo\n(.lark-worktrees/roomA/bot)"]
-        RepoB["Project B Repo\n(.lark-worktrees/roomB/bot)"]
-    end
-
-    Feishu <--> FGW
-    Telegram <--> TGW
-    FGW <--> CT
-    TGW <--> CT
-    CT <--> FC
-    FC <--> Bus
-    FC <--> WT
-    FC <--> Drivers
-    Drivers <--> Repos
-```
-
----
-
-## How Agents Communicate & How Context Works
-
-### 1. Bypassing Platform Walls: Independent Bots Outside, Shared `GroupBus` Inside
-
-Both Feishu and Telegram deliberately **block Bot A's messages from triggering Bot B's webhooks/events** (to prevent infinite loops).
-Our core architecture solves this cleanly by hosting all N bots inside **one local Hub process**:
-- Boss posts in the group → the primary listener ingests & deduplicates the message → appends it to local SQLite **`GroupBus` (`room_messages`)**;
-- When Agent A replies, it posts to the chat using **its own bot identity** (with native blue `@colleague` highlights), while the Hub immediately records the reply into `GroupBus`;
-- If the reply mentions `@Colleague`, the Hub **hands off the floor directly in local memory** to wake the next agent — zero reliance on Feishu/Telegram bot-to-bot event forwarding.
-
-```mermaid
-sequenceDiagram
-    participant Boss as Boss (Feishu / TG Group)
-    participant Bus as Local GroupBus (SQLite)
-    participant FC as FloorController
-    participant C as Claude (Session C)
-    participant X as Codex (Session X)
-    participant A as AGY (Session A)
-
-    Boss->>Bus: #1 "Design a rate limiter and debate trade-offs" (epoch=1)
-    Bus->>FC: Store #1, enqueue defaultSpeakers [Claude, Codex, AGY]
-
-    FC->>C: Select messages [#1] (resume Session C)
-    C-->>Boss: Stream as Claude bot: #2 "Use sliding window… @Codex concurrency?"
-    C->>Bus: Store #2, advance Claude cursor to #1; prioritize @Codex
-
-    FC->>X: Select messages [#1, #2] (resume Session X)
-    X-->>Boss: Stream as Codex bot: #3 "ZSET is heavy, use Lua token bucket @AGY"
-    X->>Bus: Store #3, advance Codex cursor to #2; prioritize @AGY
-
-    FC->>A: Select messages [#1, #2, #3] (resume Session A)
-    A-->>Boss: Stream as AGY bot: #4 "Repo already uses ioredis; summary @Boss"
-    A->>Bus: Store #4, advance AGY cursor to #3; no colleague @ -> converge
-```
-
-### 2. Task context and shared records
-
-Each room uses its first user request as a task ID until `/new` or `/cwd`. Each turn pins the original and latest requests, trigger, available direct reply and pending peer messages. Recent messages fill the remaining 40-message window. The cursor tracks the scanned snapshot. Use `/context codex` to inspect selected IDs, omissions and the board revision. A fresh session can recover up to eight recent messages from the same task.
-
-Use `/board` to inspect the task and `/board help` for commands. Public replies can contribute up to three short lines marked `[提议]`, `[发现]`, `[待确认]`, `[分歧]` or `[成果]`. Users can adopt a proposal with `/board accept B1` or confirm a finding with `/board verify B2`. User edits interrupt the running turn. Send `/continue` to resume. Each prompt includes up to 16 active user entries and 12 recent reports. Older entries remain available through numbered pages.
-
-In work mode, the Hub can share a limited list of newly changed tracked paths relative to the initial Git commit. It excludes pre-existing edits, untracked files and some sensitive path patterns. These observations do not establish authorship. The Hub does not automatically include patch bodies.
-
-### 3. Durable handoffs and scoped history
-
-Each explicit line such as `[请求 @Codex] Review cursor handling` creates a numbered request. Use `[答复 H1] Result` or `[阻塞 H1] Reason` for each assigned item. Check `/pending`, inspect `/pending H1`, resume with `/resume H1` or cancel with `/cancel H1`. The last speaker can delegate even at the round limit. Run one scheduler per database. Check for existing side effects before resuming interrupted work. When delivery is uncertain, check the channel before cancelling or replacing the request.
-
-Use `/context codex --preview` to estimate the next input. The default `room.contextTokens` budget is 8000 estimated text tokens. Private history and image costs are separate. Set `room.historyTools: false` to disable active lookups. Claude CLI and Codex Exec use an ephemeral stdio MCP bridge on POSIX with mkfifo. Persistent Codex and AGY clients can request a read-only lookup in discuss mode via a single line such as `[查询] {"name":"get_message","arguments":{"messageId":42}}`. OpenAI-compatible clients use function calls when enableReadTools is enabled. Queries are restricted to the active task and snapshot. Continuations may incur extra model charges.
-
-### 4. Isolation & Reset Boundaries
-- **Strict per-room isolation**: Group A (Project A) and Group B (Project B) keep completely separate `room_messages`, `bot_cursors`, `agent_sessions`, `cwd`, `mode`, and `/model` / `/effort` overrides keyed by `chat_id`;
-- **Instant Boss preemption**: Any new Boss message increments `epoch_id`, aborts in-flight child processes, and discards stale outputs so they never pollute `GroupBus`;
-- **Clean session resets**: Running `/cwd <project>`, `/worktree on|off`, or `/new` automatically clears `agent_sessions` for **that room only**, binding fresh sessions cleanly to the target directory.
-
----
-
-## Key Highlights
-
-- **Extensible N-Agent Driver Registry**:
-  - Not hardcoded to 3 bots — configure 3, 5, or 10+ agents under `agents:` in `config.yaml`, even multiple personas powered by the same backend;
-  - 5 built-in drivers out of the box: `claude-cli`, `codex-cli`, `agy-cli`, **`openai-compatible`** (one-config integration for **DeepSeek, Grok (xAI), Qwen, Kimi, OpenRouter, Ollama / vLLM**, complete with sandboxed read-only workspace tools jailed strictly inside the room's `cwd`), and **`custom-cli`** (plug in **Harness, Gemini CLI, Aider, or any custom script** via config), plus `registerDriver()` for code-level plugins.
-- **Multi-Project Group Isolation (One Hub, Many Repos)**:
-  - Invite the exact same set of Feishu bots into 10+ project groups without creating duplicate Feishu apps;
-  - Configure `projects:` short aliases (type `/cwd payment` on mobile to bind a room and automatically reset stale sessions) and optional per-group `rooms:` presets (`cwd`, `mode`, `defaultSpeakers`).
-- **Real Group Chat UX + Core Speakers / Bench Roster**:
-  - Independent Feishu bot avatars, throttled streaming cards, Boss messages without `@`, and native blue `<at>` mentions between AI colleagues;
-  - In larger groups, set `defaultSpeakers` for the core discussion squad while bench agents (e.g., Grok red-team or DeepSeek advisor) silently keep full group memory and jump in immediately whenever `@` mentioned.
-- **Local Group Bus + Human-like Floor Controller**:
-  - Single-process SQLite `GroupBus` bypasses Feishu's bot-to-bot event wall; per-bot scan cursors track message selection alongside shared task records;
-  - Explicit `@` priority + sequential handoff + lazy card creation so `[PASS]` produces **zero** empty cards + `epoch_id` instant Boss preemption + `maxAutoTurns` circuit breaker.
-- **Two-Stage Workflow + Git Worktree Isolation**:
-  - Defaults to `discuss` mode (read-only analysis & debate); once you decide, run `/mode work` and `/worktree on` so each agent edits code in its own branch `lark/<room>/<botId>` with zero file collisions.
-- **Multi-Channel Support (Feishu/Lark + Telegram)**:
-  - Run **Feishu only**, **Telegram only**, or **both channels simultaneously** on the exact same local `GroupBus` and `FloorController`;
-  - Feishu uses WebSocket long connections + interactive cards; Telegram uses `grammY` long polling + 1-second throttled streaming edits + safe HTML rendering + **Forum Topics per-topic project isolation** — zero public IP or webhook required on either platform.
-- **Image & File Attachment Passthrough (Feishu + Telegram)**:
-  - Drop error screenshots or files straight into the group; attachments download locally and pass through to all agents (native `-i` for Codex, vision `image_url` for `openai-compatible`, local file paths for Claude/AGY).
-- **Zero Public Server + Preflight Doctor**:
-  - Runs directly on your local machine, reuses your existing local CLI subscriptions, and includes `npm run doctor`, `npm run doctor:feishu`, and `npm run doctor:telegram` (auto-checks Telegram Privacy Mode status on your primary listener).
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- **Node.js >= 22.13** (Node 24 recommended; uses native `node:sqlite` with zero C++ native build steps)
-- Whatever local CLIs (`claude` / `codex` / `agy` / `harness`) or API keys (`DEEPSEEK_API_KEY` / `XAI_API_KEY`) you choose to enable
+You'll need **Node.js 22.13+** and Git. The simulator uses scripted replies and an in-memory database. No bot credentials, model keys or agent CLIs are required.
 
 ```bash
-npm install
+git clone https://github.com/schhaohao/lark_plugins.git
+cd lark_plugins
+npm ci
+npm run build
+npm start -- --local --mock --config config.example.yaml
 ```
 
-### Option A: Try the Local Terminal Group Simulator First (No Feishu Setup Needed)
+Type **How do we stop stale replies when a user interrupts?** Wait for AGY to finish, then enter `/context codex`. The simulator replies in Chinese.
+
+Look for `输入消息：1, 2`. Message `#1` is your question and `#2` is Claude’s reply. Run `/pending` to confirm the handoff is complete. Each mock agent speaks once and then passes. Press Ctrl+C and restart to replay the demo.
+
+## Connect real agents
 
 ```bash
-# 1. Zero-token mock demo (try multi-agent debate, @handoff, [PASS], /cwd, /agents, /status)
-npm run dev:mock
-
-# 2. Real local simulator (drives your actual local claude / codex / agy / API agents)
-npm run dev:local
+cp -n config.example.yaml config.yaml
+cp -n .env.example .env
 ```
 
-### Option B: Connect Real Feishu / Lark Multi-Project Groups
+Choose which `agents` to enable in `config.yaml` using the [example configuration](./config.example.yaml). Update `room.defaultSpeakers` and each channel’s `primaryListener` to match. Install and sign in to the CLIs you enable. Put API keys in `.env` using the [environment template](./.env.example).
 
-#### 1. Create One Feishu Custom App per Enabled Agent
-In the [Feishu Open Platform](https://open.feishu.cn/app) (or Lark Open Platform), create a Custom App for each agent you want in the group (e.g., `Claude`, `Codex`, `AGY`, `DeepSeek`, `Grok`):
-1. Enable the **Bot** capability (upload distinct avatars so teammates are visually distinct in chat);
-2. Grant base permissions: `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:resource`;
-3. **No-`@` Boss listening**: for ONE designated primary listener app (default `agy`), also grant `im:message.group_msg` (read all group messages);
-4. Under **Events & Callbacks**, select **Receive events via persistent connection (WebSocket)** and subscribe to `im.message.receive_v1`;
-5. Publish the apps, create your project group chats ("Project A", "Project B", …), and invite the bots.
+| Tool | Driver |
+| --- | --- |
+| Claude Code, Codex, Antigravity | `claude-cli`, `codex-cli`, `agy-cli` |
+| DeepSeek, Grok, Qwen, Ollama or vLLM | `openai-compatible` with your endpoint and model |
+| Your own CLI or script | `custom-cli` with a command and arguments |
 
-#### 2. Configure, Run Doctor, and Start
+Run `npm run dev:local` to try real models in the terminal. They can access your configured project and model services. Usage charges may apply.
 
-```bash
-cp .env.example .env
-cp config.example.yaml config.yaml
-# Enable desired agents, configure `projects` aliases and `rooms` presets in config.yaml
-# Fill in Feishu App credentials, API keys (if any), and BOSS_OPEN_IDS in .env
+### Run in a group
 
-npm run doctor:feishu   # Verify local CLIs, paths, and live Feishu bot auth
-npm run dev             # Start the multi-bot WebSocket hub
-```
+The Hub runs on your computer or server and connects outbound to either or both platforms. No public inbound port is required. Give each enabled agent its own bot identity on each active platform.
 
-> Full permission JSON templates and troubleshooting guide: **[docs/FEISHU_SETUP.md](./docs/FEISHU_SETUP.md)**.
+| Channel | Setup | Check |
+| --- | --- | --- |
+| [Feishu / Lark](./docs/FEISHU_SETUP.md) | Create custom apps, enable bots and subscribe to `im.message.receive_v1` over WebSocket. Grant the primary listener group message access and set `BOSS_OPEN_IDS`. For international Lark, set `feishu.domain: lark`. | `npm run doctor:feishu` |
+| [Telegram](./docs/TELEGRAM_SETUP.md) | Create bots with @BotFather, disable group privacy for the primary listener, and set bot tokens and `TELEGRAM_BOSS_USER_IDS`. Enable `telegram.enabled`. Disable `feishu.enabled` for Telegram alone. | `npm run doctor:telegram` |
 
-### Option C: Connect Real Telegram Multi-Project Groups
+Restrict authorized users and chats. Empty `room.allowedChatIds` and `telegram.allowedChatIds` lists leave chat IDs unrestricted. Once checks pass, run `npm start` and send `/status` in the group to verify the directory and mode. Rebuild with `npm run build` after changing the source.
 
-1. Message `@BotFather` with `/newbot` to create one bot per enabled agent and add their tokens to `.env`;
-2. Run `/setprivacy` → choose your `telegram.primaryListener` (default `AGY`) → select **`Disable`** so Boss can speak without `@`;
-3. Set `telegram.enabled: true` in `config.yaml` (can run alongside Feishu or standalone);
-4. Run doctor and start:
-   ```bash
-   npm run doctor:telegram   # Verify all bot tokens & primary listener privacy mode
-   npm run dev               # With proxy: NODE_USE_ENV_PROXY=1 npm run dev
-   ```
+> [!IMPORTANT]
+> Start in `discuss` mode with a low-privilege account. Actual access depends on the driver and OS permissions. Check your working directory, secrets and uncommitted changes before switching to `/mode work`. After `/worktree on`, verify paths with `/worktree status`. Setup failures can fall back to a shared directory. Stopping a turn does not undo actions already taken.
 
-> Full setup, Forum Topics multi-project workflow, and troubleshooting: **[docs/TELEGRAM_SETUP.md](./docs/TELEGRAM_SETUP.md)**.
+## How handoffs work
 
----
+**Who speaks next?** Default speakers take turns in order. Mention `@Codex` to call on a specific agent, including one outside the default lineup. Agents can tag a teammate or reply with `[PASS]` to stay silent. By default the Hub pauses after five autonomous turns. A new user message interrupts the current round and invalidates stale output.
 
-## Group Chat Commands
+**What does the next agent see?** The Hub stores public messages in local SQLite. It prioritizes the original request, latest message, direct references and mentions that need a response. It adds recent conversation and shared records within the input budget. Each agent keeps its own native session private.
 
-| Command | Description |
-| :--- | :--- |
-| Plain message (no `@`) | Core speakers (`defaultSpeakers`) discuss sequentially in order |
-| `@AgentName` | Wake only the mentioned teammate(s), including bench agents |
-| Send image / file | Auto-downloads and forwards attachments to all teammates |
-| `停` / `/stop` | Immediately abort active agent turn and clear pending queue |
-| `继续` / `/continue` | Resume autonomous discussion after hitting the round cap |
-| `总结` / `/summary` | Ask the primary teammate to summarize agreements, open debates, and next steps |
-| `/cwd <path \| alias>` | Bind **this group** to an isolated project directory (auto-resets this room's sessions) |
-| `/projects` | List configured project directory aliases |
-| `/agents` | List all enabled AI teammates, drivers, models, and reasoning effort levels |
-| `/model [agent model [effort] \| reset]` | View or hot-switch an agent's model & reasoning effort for **this room** |
-| `/effort [agent\|all level\|default]` | Adjust reasoning effort for one agent or all teammates (e.g. `/effort all high`) |
-| `/mode discuss` \| `/mode work` | Switch between read-only discussion and authorized code-editing mode |
-| `/worktree on\|off\|status\|clean` | Toggle, inspect, or clean per-agent Git Worktree branch isolation |
-| `/rounds <1-30>` | Dynamically adjust max autonomous turns per Boss prompt (default `5`) |
-| `/new` | Clear all agent sessions in this group and start a fresh topic |
-| `/status` / `/help` | Show current room `chat_id`, `cwd`, mode, worktree, sessions, or command reference |
+**How do projects stay separate?** Each group has its own directory setting, mode and sessions. Telegram forum topics are separate by default. Use `projects` for directory aliases and `rooms` for group presets. `/cwd` and `/new` start a fresh task while retaining local history. Groups pointing to the same directory still share files.
 
----
+### Take a review from proposal to decision
 
-## Project Structure
+Ask Claude to review retry logic and delegate two checks to Codex. The following example uses the literal protocol tags recognized by the Hub. Use the IDs from your own run.
 
 ```text
-src/
-├── index.ts                      # Entrypoint (Feishu mode / --local / --mock / --room)
-├── doctor.ts                     # `npm run doctor` & `--check-feishu` preflight checker
-├── config.ts                     # Zod-validated N-Agent + projects + rooms loader
-├── store.ts                      # Native Node SQLite store (chat_id-isolated GroupBus/sessions/cursors)
-├── prompts.ts                    # Dynamic N+1 teammate handbook, incremental feeds, [PASS] & @parser
-├── floor-controller.ts           # Turn scheduler (epoch_id preemption, core/bench, handoff, circuit breaker)
-├── worktree.ts                   # Per-(chat_id, bot_id) Git Worktree isolation manager
-├── adapters/
-│   ├── index.ts                  # Pluggable Driver Registry (5 built-in drivers + registerDriver)
-│   ├── claude.ts                 # `claude-cli` stream-json adapter
-│   ├── codex.ts                  # `codex-cli` adapter (prefers `codex app-server`, auto-falls back to `codex exec`)
-│   ├── codex-app-server.ts       # Persistent `codex app-server` JSON-RPC 2.0 client (Desktop sidebar sync + token streaming)
-│   ├── agy.ts                    # `agy-cli` stream-json adapter (agy 1.6+ nested schema)
-│   ├── openai-compatible.ts      # Universal SSE streaming adapter (DeepSeek / Grok / Qwen / Ollama + Vision)
-│   ├── workspace-tools.ts        # Sandboxed read-only workspace tools (list_files / read_file / grep_search)
-│   ├── custom-cli.ts             # Generic external CLI / Harness / script adapter
-│   └── mock.ts                   # Deterministic mock adapter for demos & tests
-├── feishu/
-│   ├── gateway.ts                # Multi-bot Feishu WSClient manager, whitelist, dedup, attachments, <at>
-│   └── card-streamer.ts          # Throttled streaming card updater with 24KB rollover & silent recall
-├── telegram/
-│   ├── gateway.ts                # Multi-bot Telegram (grammY) long polling, dedup, whitelist, attachments, Topics
-│   └── streamer.ts               # 1s throttled streaming edits, safe HTML, 3900-char chunking, 429 backoff
-└── channels/
-    └── composite-transport.ts    # Multi-channel router (`tg:...` -> Telegram, default -> Feishu)
+Claude
+[提议] Deduplicate events by message ID
+[请求 @Codex] Check whether duplicate callbacks run the same job twice
+[请求 @Codex] Check whether deduplication survives a restart
+
+Codex
+[答复 H1] Reproduced. Duplicate callbacks ran the job twice
+[阻塞 H2] Missing restart logs
 ```
 
----
+1. Inspect the source with `/pending H2`. Supply the logs and resume just that request with `/resume H2`. Check for existing changes before retrying.
+2. Find the proposal with `/board`. Once you decide to adopt it, send `/board accept B1` and record `/board constraint No new external dependencies`.
+3. Editing the board interrupts the current turn. Send `/continue` or mention the next agent. Your decision is now available to later speakers.
 
-## Roadmap
+<details>
+<summary><strong>Shared records, recovery and retries</strong></summary>
 
-- [x] Competitive research, Feishu multi-bot verification, and architecture RFC ([DESIGN.md](./DESIGN.md))
-- [x] **Phase 1 (MVP)**: Multi-bot WebSocket hub + `GroupBus` + `FloorController` + streaming cards + local simulator
-- [x] **Phase 1.5 (Extensible Architecture)**: Dynamic N-Agent Driver Registry (`claude-cli` / `codex-cli` / `agy-cli` / `openai-compatible` with sandboxed read tools / `custom-cli`) + multi-project `projects`/`rooms` isolation + core/bench roster
-- [x] **Phase 2 (Concurrent Engineering & Multi-Channel)**: Git Worktree isolation (`/worktree`) + image/file attachment passthrough + **Full Telegram multi-bot support (`grammY` long polling + throttled streaming + Forum Topics isolation)** + **Persistent `codex app-server` (JSON-RPC 2.0 token streaming + live Codex Desktop sidebar sync)** + per-room `/model` & `/effort` hot-switching + `npm run doctor` (Feishu & Telegram live checks) + bilingual & setup docs
-- [ ] **Phase 3**: Persistent bidirectional streams for Claude / AGY + interactive Feishu approval cards (ACP) + external NPM driver plugin discovery
+- Public reports use `[提议]` (proposal), `[发现]` (finding), `[分歧]` (disagreement), `[待确认]` (open question) or `[成果]` (result). Each reply can contribute three entries of up to 320 characters each. After checking a finding, use `/board verify B2`. See `/board help` for edits and `/board history` for changes.
+- Inputs include up to 16 active user entries and 12 recent reports. Use `/board 2` for older entries. Work mode records selected tracked file paths and baselines. Paths alone cannot establish authorship. The Hub does not automatically collect patch contents.
+- Unfinished requests survive the turn limit. Interrupted work becomes blocked on restart. If publication is uncertain, check the chat before cancelling and replacing a request. Run one scheduler per SQLite database. Stop the previous process and back up the database before upgrading.
+
+</details>
+
+<details>
+<summary><strong>Context budget and history tools</strong></summary>
+
+- The recent message window defaults to 40 messages. `room.contextTokens` defaults to 8,000 estimated tokens of added text per turn, with a separate 96,000-byte prompt limit. Native sessions, images and tool overhead are separate. The Hub skips the model call if required content cannot fit.
+- `/context codex --preview` estimates the next input without claiming work. `/context codex` shows the last delivery, including selected IDs, omissions and lookups.
+- `room.historyTools` is on by default. Each turn allows three distinct read-only lookups within the task snapshot, totaling roughly 2,000 tokens. Follow-up calls may incur charges. Set it to `false` to disable lookups.
+
+| Driver | History access |
+| --- | --- |
+| `claude-cli`, `codex-exec` | Temporary MCP bridge requiring POSIX `mkfifo`. Basic context remains available if the bridge fails. |
+| `codex-cli`, `codex-app-server`, `agy-cli` | In discuss mode, send a line such as `[查询] {"name":"get_message","arguments":{"messageId":42}}`. Follow-ups require a resumable session. |
+| `openai-compatible` | Native function calls with `enableReadTools` enabled, subject to `maxToolSteps`. |
+
+</details>
+
+## Commands
+
+| Action | Commands |
+| --- | --- |
+| Stop, continue, summarize or cap turns | `/stop` · `/continue` · `/summary` · `/rounds 3` |
+| List projects, switch directories or start fresh | `/projects` · `/cwd current` · `/new` |
+| Inspect agents, models and reasoning effort | `/agents` · `/model` · `/effort` |
+| Track, resume or cancel a handoff | `/pending` · `/resume H2` · `/cancel H2` |
+| Inspect decisions and message delivery | `/board` · `/context codex` |
+| Switch modes or check worktrees | `/mode discuss` · `/mode work` · `/worktree status` |
+| Inspect the room or list all commands | `/status` · `/help` |
+
+## Contributing
+
+[Issues](https://github.com/schhaohao/lark_plugins/issues) and pull requests are welcome. For context bugs, include a redacted message sequence, driver name and `/context` output. Keep credentials, databases and private code out of reports.
+
+See the [development guide](./docs/DEVELOPMENT.md) and [design notes](./DESIGN.md). Run `npm run typecheck`, `npm test` and `npm run build` before submitting changes.
 
 ## License
 
-MIT
+[MIT](./LICENSE)
