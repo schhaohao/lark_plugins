@@ -182,6 +182,7 @@ export class FeishuCardStreamer implements TurnStreamHandle {
       },
     });
     this.messageId = resp.data?.message_id;
+    if (!this.messageId || resp.code) throw new Error(`Feishu card creation failed (${resp.code})`);
     this.lastFlushedAt = Date.now();
   }
 
@@ -230,7 +231,7 @@ export class FeishuCardStreamer implements TurnStreamHandle {
         markdown: chunks[i],
       });
       try {
-        await this.opts.client.im.v1.message.create({
+        const sent = await this.opts.client.im.v1.message.create({
           params: { receive_id_type: 'chat_id' },
           data: {
             receive_id: this.opts.chatId,
@@ -238,12 +239,14 @@ export class FeishuCardStreamer implements TurnStreamHandle {
             content: partCard,
           },
         });
+        if (sent.code || !sent.data?.message_id) throw new Error(`Feishu continuation failed (${sent.code})`);
       } catch (err) {
         log.error('Failed to send continuation card', {
           bot: this.opts.bot.id,
           part: i + 1,
           error: err instanceof Error ? err.message : String(err),
         });
+        throw err;
       }
     }
 
@@ -328,13 +331,15 @@ export class FeishuCardStreamer implements TurnStreamHandle {
           markdown: safeChunk || '_正在思考…_',
         });
 
-        await this.opts.client.im.v1.message.patch({
+        const patched = await this.opts.client.im.v1.message.patch({
           path: { message_id: this.messageId },
           data: { content },
         });
+        if (patched.code) throw new Error(`Feishu patch failed (${patched.code})`);
         this.lastFlushedAt = Date.now();
       })
       .catch((err) => {
+        if (isFinal) throw err;
         log.warn('Card patch failed', {
           bot: this.opts.bot.id,
           messageId: this.messageId,

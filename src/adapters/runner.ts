@@ -25,6 +25,7 @@ export interface JsonlChunk {
  * Gracefully terminates the child process when AbortSignal fires.
  */
 export async function* spawnJsonlProcess(opts: SpawnJsonlOptions): AsyncIterable<JsonlChunk> {
+  if (opts.signal.aborted) return;
   const child = spawn(opts.command, opts.args, {
     cwd: opts.cwd,
     env: { ...process.env, ...opts.env },
@@ -35,17 +36,17 @@ export async function* spawnJsonlProcess(opts: SpawnJsonlOptions): AsyncIterable
     if (!child.killed) {
       child.kill('SIGTERM');
       setTimeout(() => {
-        if (!child.killed) child.kill('SIGKILL');
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }, 2000).unref();
     }
   };
 
-  if (opts.signal.aborted) {
-    onAbort();
-    return;
-  }
   opts.signal.addEventListener('abort', onAbort, { once: true });
 
+  // The CLI can exit or be interrupted before consuming the prompt.
+  child.stdin.on('error', err => {
+    if (!opts.signal.aborted) log.warn('CLI stdin closed', { command: opts.command, error: err.message });
+  });
   if (opts.stdinText !== undefined && child.stdin) {
     child.stdin.write(opts.stdinText);
     child.stdin.end();
@@ -99,13 +100,15 @@ export async function* spawnJsonlProcess(opts: SpawnJsonlOptions): AsyncIterable
     log.debug('CLI stderr', { command: opts.command, line: trimmed });
   });
 
-  child.on('close', (code) => {
+  child.on('close', (code, signal) => {
     stdoutRl.close();
     stderrRl.close();
     opts.signal.removeEventListener('abort', onAbort);
     done = true;
-    if (code !== 0 && stderrLines.length > 0 && !opts.signal.aborted) {
-      push({ type: 'stderr', line: stderrLines.slice(-6).join('\n') });
+    if (code !== 0 && !opts.signal.aborted) {
+      // Adapters synthesize a final answer on exit. Never signal success on a failed exit.
+      push({ type: 'stderr', line: stderrLines.slice(-6).join('\n') || `CLI exited: ${signal ?? code}` });
+      return;
     }
     push({ type: 'exit', code });
   });

@@ -97,36 +97,26 @@ sequenceDiagram
     Boss->>Bus: #1 "Design a rate limiter and debate trade-offs" (epoch=1)
     Bus->>FC: Store #1, enqueue defaultSpeakers [Claude, Codex, AGY]
 
-    FC->>C: Feed unseen delta [#1] (resume Session C)
+    FC->>C: Select messages [#1] (resume Session C)
     C-->>Boss: Stream as Claude bot: #2 "Use sliding window… @Codex concurrency?"
-    C->>Bus: Store #2, advance Claude cursor to #2; prioritize @Codex
+    C->>Bus: Store #2, advance Claude cursor to #1; prioritize @Codex
 
-    FC->>X: Feed unseen delta [#1, #2] (resume Session X)
+    FC->>X: Select messages [#1, #2] (resume Session X)
     X-->>Boss: Stream as Codex bot: #3 "ZSET is heavy, use Lua token bucket @AGY"
-    X->>Bus: Store #3, advance Codex cursor to #3; prioritize @AGY
+    X->>Bus: Store #3, advance Codex cursor to #2; prioritize @AGY
 
-    FC->>A: Feed unseen delta [#1, #2, #3] (resume Session A)
+    FC->>A: Select messages [#1, #2, #3] (resume Session A)
     A-->>Boss: Stream as AGY bot: #4 "Repo already uses ioredis; summary @Boss"
-    A->>Bus: Store #4, advance AGY cursor to #4; no colleague @ -> converge
+    A->>Bus: Store #4, advance AGY cursor to #3; no colleague @ -> converge
 ```
 
-### 2. Two-Layer Context Model (Full Group Awareness + Minimal Token Cost)
+### 2. Task context and shared records
 
-Each agent in each project room maintains **two complementary layers of context**:
+Each room uses its first user request as a task ID until `/new` or `/cwd`. Each turn pins the original and latest requests, trigger, available direct reply and pending peer messages. Recent messages fill the remaining 40-message window. The cursor tracks the scanned snapshot. Use `/context codex` to inspect selected IDs, omissions and the board revision. A fresh session can recover up to eight recent messages from the same task.
 
-1. **Private Persistent Session (`agent_sessions (chat_id, bot_id)`)**:
-   - Claude / Codex / AGY each preserve their native persistent CLI session (`--resume`), and `openai-compatible` maintains its conversation thread;
-   - Every file an agent already read, every codebase check it performed, stays inside its own session without re-reading the repo on every turn.
-2. **Shared Incremental Group Feed (`bot_cursors (chat_id, bot_id)` + `room_messages`)**:
-   - The Hub tracks each agent's `last_seen_msg_id` cursor;
-   - Whenever an agent is scheduled to speak, the Hub queries only `id > last_seen_msg_id` and injects just the **unseen incremental messages** with speaker labels:
-     ```text
-     [Room Status] Mode: discuss (read-only) | CWD: /workspace/payment
-     [New Group Messages]
-     [Boss]: Design a rate limiter and debate trade-offs
-     [Claude]: Use sliding window… @Codex concurrency?
-     ```
-   - Every teammate (including bench agents like DeepSeek or Grok that stay silent until `@` mentioned) gets full visibility into prior group discussion without wasting tokens re-sending the entire history.
+Use `/board` to inspect the task and `/board help` for commands. Public replies can contribute up to three short lines marked `[提议]`, `[发现]`, `[待确认]`, `[分歧]` or `[成果]`. Users can adopt a proposal with `/board accept B1` or confirm a finding with `/board verify B2`. User edits interrupt the running turn. Send `/continue` to resume. Each prompt includes up to 16 active user entries and 12 recent reports. Older entries remain available through numbered pages.
+
+In work mode, the Hub can share a limited list of newly changed tracked paths relative to the initial Git commit. It excludes pre-existing edits, untracked files and some sensitive path patterns. These observations do not establish authorship. The Hub does not automatically include patch bodies.
 
 ### 3. Isolation & Reset Boundaries
 - **Strict per-room isolation**: Group A (Project A) and Group B (Project B) keep completely separate `room_messages`, `bot_cursors`, `agent_sessions`, `cwd`, `mode`, and `/model` / `/effort` overrides keyed by `chat_id`;
@@ -147,7 +137,7 @@ Each agent in each project room maintains **two complementary layers of context*
   - Independent Feishu bot avatars, throttled streaming cards, Boss messages without `@`, and native blue `<at>` mentions between AI colleagues;
   - In larger groups, set `defaultSpeakers` for the core discussion squad while bench agents (e.g., Grok red-team or DeepSeek advisor) silently keep full group memory and jump in immediately whenever `@` mentioned.
 - **Local Group Bus + Human-like Floor Controller**:
-  - Single-process SQLite `GroupBus` bypasses Feishu's bot-to-bot event wall; per-bot read cursors feed only incremental unseen messages to save tokens;
+  - Single-process SQLite `GroupBus` bypasses Feishu's bot-to-bot event wall; per-bot scan cursors track message selection alongside shared task records;
   - Explicit `@` priority + sequential handoff + lazy card creation so `[PASS]` produces **zero** empty cards + `epoch_id` instant Boss preemption + `maxAutoTurns` circuit breaker.
 - **Two-Stage Workflow + Git Worktree Isolation**:
   - Defaults to `discuss` mode (read-only analysis & debate); once you decide, run `/mode work` and `/worktree on` so each agent edits code in its own branch `lark/<room>/<botId>` with zero file collisions.

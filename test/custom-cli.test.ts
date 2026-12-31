@@ -73,3 +73,15 @@ test('AdapterRegistry supports registering custom plugin drivers at runtime', ()
   const adapter = createAdapterForBot(makeCustomBot({ id: 'custom1', driver: 'my-plugin-driver' }));
   assert.equal(adapter.id, 'custom1');
 });
+
+test('CLI failure without stderr cannot promote a partial delta to a final answer', async () => {
+  const adapter = new CustomCliAdapter(makeCustomBot({
+    extraArgs: ['-e', "console.log(JSON.stringify({delta:'partial'})); process.exitCode=7"],
+  }));
+  const events: AgentTurnEvent[] = [];
+  for await (const ev of adapter.runTurn({
+    prompt: '', cwd: process.cwd(), mode: 'discuss', signal: new AbortController().signal,
+  })) events.push(ev);
+  assert.ok(events.some(ev => ev.type === 'error' && ev.text?.includes('7')));
+  assert.ok(!events.some(ev => ev.type === 'final'));
+});

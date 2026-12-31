@@ -170,6 +170,7 @@ export interface AgentTurnParams {
 export interface AgentAdapter {
   readonly id: BotId;
   readonly driver: DriverType;
+  hasSession?(sessionId: string): boolean;
   runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent>;
 }
 
@@ -196,6 +197,7 @@ export interface MessageTransport {
 export interface BossMessageInput {
   chatId: string;
   messageId?: string;
+  parentMessageId?: string;
   senderOpenId?: string;
   senderName?: string;
   text: string;

@@ -291,6 +291,7 @@ export class TelegramGateway implements MessageTransport {
         await this.onBossMessage({
           chatId: roomId,
           messageId: String(msg.message_id),
+          parentMessageId: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
           senderOpenId: String(from.id),
           senderName: this.config.room.bossName,
           text,

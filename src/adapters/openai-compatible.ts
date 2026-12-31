@@ -80,6 +80,10 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     this.id = botConfig.id;
   }
 
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
   async *runTurn(params: AgentTurnParams): AsyncIterable<AgentTurnEvent> {
     const effectiveModel = params.model ?? this.botConfig.model;
     if (!this.botConfig.baseUrl || !effectiveModel) {
@@ -93,20 +97,18 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     const sessionId = params.sessionId || `oai-${this.id}-${crypto.randomUUID()}`;
     yield { type: 'session', sessionId };
 
-    let history = this.sessions.get(sessionId);
+    let history = this.sessions.get(sessionId)?.slice();
     if (!history) {
       history = [];
       if (params.systemPrompt) {
         history.push({ role: 'system', content: params.systemPrompt });
       }
-      this.sessions.set(sessionId, history);
     }
 
     // Keep history bounded so long sessions don't exceed context limits
     if (history.length > 40) {
       const systemMsg = history[0]?.role === 'system' ? [history[0]] : [];
       history = [...systemMsg, ...history.slice(-30)];
-      this.sessions.set(sessionId, history);
     }
 
     history.push({ role: 'user', content: buildUserContent(params.prompt, params.attachments) });
@@ -191,6 +193,11 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
         // Non-streaming JSON fallback
         const json = (await resp.json()) as Record<string, unknown>;
         const choices = Array.isArray(json.choices) ? json.choices : [];
+        const finish = (choices[0] as Record<string, unknown> | undefined)?.finish_reason;
+        if (finish === 'length' || finish === 'content_filter') {
+          yield { type: 'error', text: 'Incomplete response: ' + finish };
+          return;
+        }
         const msg = (choices[0] as Record<string, unknown> | undefined)?.message as
           | Record<string, unknown>
           | undefined;
@@ -232,6 +239,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     }
 
     if (!params.signal.aborted) {
+      if (finalAnswer.trim()) this.sessions.set(sessionId, history);
       yield { type: 'final', text: finalAnswer };
     }
   }
@@ -245,6 +253,7 @@ export async function* consumeOpenAISse(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let finished = false;
 
   const toolMap = new Map<
     number,
@@ -255,8 +264,7 @@ export async function* consumeOpenAISse(
     while (true) {
       if (signal.aborted) break;
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
 
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
@@ -265,7 +273,10 @@ export async function* consumeOpenAISse(
         const line = rawLine.trim();
         if (!line || !line.startsWith('data:')) continue;
         const payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
+        if (payload === '[DONE]') {
+          finished = true;
+          continue;
+        }
 
         let obj: Record<string, unknown>;
         try {
@@ -274,7 +285,11 @@ export async function* consumeOpenAISse(
           continue;
         }
 
+        if (obj.error) throw new Error('Provider returned an error event');
         const choices = Array.isArray(obj.choices) ? obj.choices : [];
+        const reason = (choices[0] as Record<string, unknown> | undefined)?.finish_reason;
+        if (reason === 'length' || reason === 'content_filter') throw new Error('Incomplete response: ' + reason);
+        if (reason === 'stop' || reason === 'tool_calls') finished = true;
         const delta = (choices[0] as Record<string, unknown> | undefined)?.delta as
           | Record<string, unknown>
           | undefined;
@@ -310,7 +325,9 @@ export async function* consumeOpenAISse(
           }
         }
       }
+      if (done) break;
     }
+    if (!finished && !signal.aborted) throw new Error('SSE closed without a completion marker');
   } finally {
     reader.releaseLock();
   }

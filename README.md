@@ -97,36 +97,35 @@ sequenceDiagram
     Boss->>Bus: #1 "帮我设计限流方案，你们先讨论" (epoch=1)
     Bus->>FC: 写入 #1，按 defaultSpeakers 依次入队 [Claude, Codex, AGY]
 
-    FC->>C: 仅喂游标后新增消息 [#1] (resume Session C)
+    FC->>C: 选中群消息 [#1] (resume Session C)
     C-->>Boss: 以 Claude 机器人流式发消息：#2 "建议滑动窗口… @Codex 看并发"
-    C->>Bus: 写入 #2，Claude 游标推进至 #2；解析 @Codex 优先接棒
+    C->>Bus: 写入 #2，Claude 扫描至 #1；解析 @Codex 优先接棒
 
-    FC->>X: 仅喂游标后新增消息 [#1, #2] (resume Session X)
+    FC->>X: 选中群消息 [#1, #2] (resume Session X)
     X-->>Boss: 以 Codex 机器人流式发消息：#3 "ZSET 内存大，改 Lua 令牌桶 @AGY"
-    X->>Bus: 写入 #3，Codex 游标推进至 #3；解析 @AGY 接棒
+    X->>Bus: 写入 #3，Codex 扫描至 #2；解析 @AGY 接棒
 
-    FC->>A: 仅喂游标后新增消息 [#1, #2, #3] (resume Session A)
+    FC->>A: 选中群消息 [#1, #2, #3] (resume Session A)
     A-->>Boss: 以 AGY 机器人流式发消息：#4 "仓库已有 ioredis，收敛方案如下 @老板"
-    A->>Bus: 写入 #4，AGY 游标推进至 #4；未 @ 同事，讨论自然收敛
+    A->>Bus: 写入 #4，AGY 扫描至 #3；未 @ 同事，讨论自然收敛
 ```
 
-### 2. 双层上下文模型（既全局可见，又极省 Token）
+### 2. 每次发言能看到什么
 
-每个 Agent 在每个项目群里同时拥有**两层上下文**：
+每群首条业务消息的编号标识当前任务。追问沿用任务，`/new` 或 `/cwd` 开始新的上下文边界。任务记录和群消息保存在本地 SQLite，原生 CLI 会话各自独立。
 
-1. **私有长期记忆（`agent_sessions (chat_id, bot_id)`）**：
-   - Claude / Codex / AGY 各自保留自己的原生持久会话（`--resume`），OpenAI-compatible 保留会话消息历史；
-   - 某个 Agent 刚才读过哪些代码文件、跑过什么分析、得出什么推理，都会留在它自己的 Session 里，下一轮不用重头读仓库。
-2. **共享增量群聊视野（`bot_cursors (chat_id, bot_id)` + `room_messages`）**：
-   - Hub 为每个 Agent 记录一个 `last_seen_msg_id` 已读游标；
-   - 每次轮到某 Agent 发言时，Hub 只查询 `id > last_seen_msg_id` 的**增量新消息**，拼成紧凑的 `[群聊新增消息]` 块投喂给它：
-     ```text
-     [群状态提醒] 当前模式: 讨论模式(只读) | 工作目录: /workspace/payment
-     [群聊新增消息]
-     [老板]: 这个限流方案你们先讨论一下
-     [Claude]: 我建议 Redis 滑动窗口… @Codex 你看并发怎么处理？
-     ```
-   - 这样既保证了**全员互相看见（包括替补席上平时不发言的 DeepSeek / Grok，一旦被 `@` 立刻能看到前面完整的群聊增量）**，又避免每轮把整段历史重复塞给模型浪费额度。
+- **本轮输入**优先保留原始请求、最新业务消息、当前指令、可解析的直接引用、待回应同事的消息。再从近期记录补足 40 条。扫描游标只表示已处理的快照上界。用 `/context codex` 查看实际选中的编号和省略数量。
+- **共享记录**保留最多 16 条有效用户条目和最近 12 条有效报告。更早的条目可用 `/board 2` 等命令翻页查看。任务编号 T、条目编号 B 和消息编号 # 分开显示。
+- **会话恢复**在没有会话 ID 或 OpenAI 兼容驱动的内存历史丢失时，从本任务最近 8 条已扫描消息中补足剩余窗口。已有原生 CLI 会话仍由对应驱动恢复。模型输入不包含其他 Agent 的私有会话。
+
+#### 如何共享一项结论
+
+1. 在群里发送任务，例如「@Claude 对比两个方案，请把推荐项标为提议」。Agent 可以在公开回复中单独写一行 `[提议] 使用 SQLite`。同样支持 `[发现]`、`[分歧]`、`[待确认]` 和 `[成果]`。只有成功发布的回复会入库，每次最多 3 条，每条最多 320 个字符。
+2. 输入 `/board` 查看编号。若提议为 B1，可用 `/board accept B1` 采纳。发现需由用户核验后使用 `/board verify B2` 确认。成果和发现不会自动成为已验证事实。
+3. 用 `/board constraint 不增加模型调用` 添加约束，或用 `/board goal 只验证边界条件` 更新目标。修改会打断当前执行，随后发「继续」或点名下一位。共享约束提供给模型参考，实际工具权限仍由运行模式和驱动控制。
+4. 用 `/board replace B3 新内容` 更新用户条目，`/board close B3` 关闭条目。历史记录仍在数据库中，`/board history` 显示最近 10 次变更。
+
+在 work 模式下，Hub 会比较执行前后 Git 已跟踪文件相对基线的差异，记录部分新增差异的路径和基线，跳过原本已有改动的路径、未跟踪文件和部分敏感路径。不会自动收集补丁正文，也不能仅凭路径判断改动归属。Agent 主动写入公开回复的内容仍会共享。
 
 ### 3. 上下文隔离与重置边界
 - **跨群彻底隔离**：群 A（项目 A）和群 B（项目 B）的 `room_messages`、`bot_cursors`、`agent_sessions`、`cwd`、`mode`、`/model` 覆盖全部按 `chat_id` 独立存储，绝不串台；
@@ -147,7 +146,7 @@ sequenceDiagram
   - 独立头像、独立流式卡片、老板免 `@` 发言、下属间原生蓝色 `<at>` 高亮互相点名；
   - 当群里下属较多时，可设 `defaultSpeakers` 作为主力默认讨论，其余下属（如 Grok 红队、DeepSeek 算法顾问）静默保留完整群聊记忆，被 `@` 到立刻无缝接茬。
 - **本地 Group Bus + 拟人化发言权调度（Floor Controller）**：
-  - 单进程 SQLite 总线绕过飞书“Bot 互不可见”的限制，按独立游标仅增量投喂新消息，省 Token；
+  - 单进程 SQLite 总线绕过飞书“Bot 互不可见”的限制，按任务选择原文和共享记录；
   - 显式 `@` 优先 + 顺位接力 + `[PASS]` 零发卡静默 + `epoch_id` 老板随时插话抢占打断 + 自主讨论轮数熔断刹车。
 - **两阶段工作流 + Git Worktree 并发隔离**：默认 `discuss` 模式只读本地仓库；老板拍板后发 `/mode work` 与 `/worktree on`，每位下属自动在独立分支 `lark/<群>/<botId>` 写代码，互不覆盖。
 - **双平台统一支持（飞书 / Lark + Telegram）**：
@@ -236,6 +235,8 @@ npm run dev             # 启动长连接服务
 | `/worktree on\|off\|status\|clean` | 开启/关闭/查看/清理多 Agent 并发改代码 Git Worktree 隔离 |
 | `/rounds <1-30>` | 动态调整自主讨论轮数上限（默认 5 轮） |
 | `/new` | 清空本群所有下属会话，开启新话题 |
+| `/board` / `/board help` | 查看当前任务记录和操作方法 |
+| `/context [Agent]` | 查看最近一次上下文投递元数据 |
 | `/status` / `/help` | 查看当前群 ID、目录、模式、会话状态或指令列表 |
 
 ---

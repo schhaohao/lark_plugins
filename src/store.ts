@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Blackboard } from './memory/blackboard.js';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   Attachment,
@@ -12,8 +13,22 @@ import type {
   SenderRole,
 } from './types.js';
 
+export interface DeliveryRecord {
+  after: number;
+  through: number;
+  selectedIds: number[];
+  triggerIds: number[];
+  omitted: number;
+  taskId?: number;
+  boardRevision?: number;
+  boardIds?: number[];
+  recoveryIds?: number[];
+  outcome: 'completed' | 'pass' | 'error' | 'timeout' | 'empty' | 'publish_failed';
+}
+
 export class HubStore {
   private readonly db: DatabaseSync;
+  readonly board: Blackboard;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -21,6 +36,7 @@ export class HubStore {
     }
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.board = new Blackboard(this.db);
   }
 
   private initSchema(): void {
@@ -43,6 +59,16 @@ export class HubStore {
 
       CREATE INDEX IF NOT EXISTS idx_room_messages_chat_id_id
         ON room_messages (chat_id, id);
+
+      CREATE INDEX IF NOT EXISTS idx_room_external_message
+        ON room_messages (chat_id, feishu_message_id);
+      CREATE TABLE IF NOT EXISTS context_deliveries (
+        id INTEGER PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        details TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_context_latest ON context_deliveries(chat_id, bot_id, id);
 
       CREATE TABLE IF NOT EXISTS bot_cursors (
         chat_id TEXT NOT NULL,
@@ -85,6 +111,14 @@ export class HubStore {
       );
     `);
 
+    // Older rooms have no reliable reset boundary for back-references.
+    this.ensureColumn('room_state', 'context_floor', 'INTEGER');
+    this.ensureColumn('room_state', 'first_request_id', 'INTEGER');
+    this.ensureColumn('room_state', 'latest_request_id', 'INTEGER');
+    this.db.exec(`UPDATE room_state SET context_floor = (
+      SELECT COALESCE(MAX(id), 0) FROM room_messages WHERE chat_id = room_state.chat_id
+    ) WHERE context_floor IS NULL`);
+
     // Backwards-compatible column migrations for existing Phase 1 SQLite files
     this.ensureColumn('room_state', 'worktree_enabled', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('room_messages', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
@@ -119,8 +153,8 @@ export class HubStore {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO room_state (chat_id, cwd, mode, worktree_enabled, epoch_id, max_auto_turns, paused, updated_at)
-         VALUES (?, ?, ?, 0, 0, ?, 0, ?)`,
+        `INSERT INTO room_state (chat_id, cwd, mode, worktree_enabled, epoch_id, max_auto_turns, paused, updated_at, context_floor)
+         VALUES (?, ?, ?, 0, 0, ?, 0, ?, 0)`,
       )
       .run(chatId, defaults.cwd, defaults.mode, defaults.maxAutoTurns, now);
 
@@ -257,16 +291,10 @@ export class HubStore {
     };
   }
 
-  getMessagesSince(chatId: string, afterId: number, limit = 50): RoomMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, attachments_json, epoch_id, created_at
-         FROM room_messages
-         WHERE chat_id = ? AND id > ?
-         ORDER BY id ASC
-         LIMIT ?`,
-      )
-      .all(chatId, afterId, limit) as Array<{
+  private messages(where: string, args: (string | number)[], order: 'ASC' | 'DESC', limit: number): RoomMessage[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM room_messages WHERE ${where} ORDER BY id ${order} LIMIT ?`,
+    ).all(...args, limit) as Array<{
       id: number;
       chat_id: string;
       feishu_message_id: string | null;
@@ -293,40 +321,69 @@ export class HubStore {
     }));
   }
 
-  getRecentMessages(chatId: string, limit = 20): RoomMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, chat_id, feishu_message_id, sender_role, sender_name, content, mentions_json, attachments_json, epoch_id, created_at
-         FROM room_messages
-         WHERE chat_id = ?
-         ORDER BY id DESC
-         LIMIT ?`,
-      )
-      .all(chatId, limit) as Array<{
-      id: number;
-      chat_id: string;
-      feishu_message_id: string | null;
-      sender_role: SenderRole;
-      sender_name: string;
-      content: string;
-      mentions_json: string;
-      attachments_json: string | null;
-      epoch_id: number;
-      created_at: number;
-    }>;
+  getMessagesSince(chatId: string, afterId: number, limit = 50): RoomMessage[] {
+    return this.messages('chat_id = ? AND id > ?', [chatId, afterId], 'ASC', limit);
+  }
 
-    return rows.reverse().map((row) => ({
-      id: row.id,
-      chatId: row.chat_id,
-      feishuMessageId: row.feishu_message_id ?? undefined,
-      senderRole: row.sender_role,
-      senderName: row.sender_name,
-      content: row.content,
-      mentions: safeParseArray(row.mentions_json),
-      attachments: safeParseAttachments(row.attachments_json),
-      epochId: row.epoch_id,
-      createdAt: row.created_at,
-    }));
+  getRecentMessages(chatId: string, limit = 20): RoomMessage[] {
+    return this.messages('chat_id = ?', [chatId], 'DESC', limit).reverse();
+  }
+
+  rememberUserRequest(chatId: string, id: number): void {
+    this.db.prepare(`UPDATE room_state SET first_request_id = COALESCE(first_request_id, ?),
+      latest_request_id = ? WHERE chat_id = ?`).run(id, id, chatId);
+  }
+
+  getRequestAnchors(chatId: string): number[] {
+    const row = this.db.prepare('SELECT first_request_id, latest_request_id FROM room_state WHERE chat_id = ?')
+      .get(chatId);
+    return [...new Set([row?.first_request_id, row?.latest_request_id].filter((id): id is number => typeof id === 'number'))];
+  }
+
+  resolveParent(chatId: string, externalId: string): number | undefined {
+    const row = this.db.prepare(`SELECT id FROM room_messages WHERE chat_id = ?
+      AND feishu_message_id = ? AND id > (SELECT context_floor FROM room_state WHERE chat_id = ?)
+      ORDER BY id DESC LIMIT 1`).get(chatId, externalId, chatId);
+    return row ? Number(row.id) : undefined;
+  }
+
+  getContextCandidates(chatId: string, botId: BotId, after: number, through: number, pins: number[], limit: number) {
+    const filter = 'chat_id = ? AND id > ? AND id <= ? AND sender_role <> ?';
+    const args = [chatId, after, through, botId];
+    const recent = this.messages(filter, args, 'DESC', limit);
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS n FROM room_messages WHERE ${filter}`).get(...args)!.n);
+    const required = this.messages(
+      'chat_id = ? AND id <= ? AND id IN (SELECT value FROM json_each(?))',
+      [chatId, through, JSON.stringify(pins)], 'ASC', pins.length,
+    );
+    return { recent, total, required };
+  }
+
+  recentTaskHistory(chatId: string, taskId: number, through: number) {
+    return this.messages('chat_id = ? AND id >= ? AND id <= ?', [chatId, taskId, through], 'DESC', 8);
+  }
+
+  recordDelivery(chatId: string, botId: BotId, details: DeliveryRecord): void {
+    this.db.prepare('INSERT INTO context_deliveries(chat_id, bot_id, details) VALUES (?, ?, ?)')
+      .run(chatId, botId, JSON.stringify(details));
+  }
+
+  latestDelivery(chatId: string, botId: BotId): DeliveryRecord | undefined {
+    const row = this.db.prepare(`SELECT details FROM context_deliveries
+      WHERE chat_id = ? AND bot_id = ? ORDER BY id DESC LIMIT 1`).get(chatId, botId);
+    return row ? JSON.parse(String(row.details)) : undefined;
+  }
+
+  transaction<T>(write: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   getLatestMessageId(chatId: string): number {
@@ -340,7 +397,10 @@ export class HubStore {
     const row = this.db
       .prepare(`SELECT last_seen_msg_id FROM bot_cursors WHERE chat_id = ? AND bot_id = ?`)
       .get(chatId, botId) as { last_seen_msg_id: number } | undefined;
-    return row ? Number(row.last_seen_msg_id) : 0;
+    if (row) return Number(row.last_seen_msg_id);
+    // Agents enabled after /new or /cwd must also respect the reset.
+    const room = this.db.prepare('SELECT context_floor FROM room_state WHERE chat_id = ?').get(chatId);
+    return Number(room?.context_floor ?? 0);
   }
 
   setBotCursor(chatId: string, botId: BotId, lastSeenMsgId: number): void {
@@ -376,6 +436,9 @@ export class HubStore {
 
   advanceAllCursorsToLatest(chatId: string, botIds: BotId[]): void {
     const latest = this.getLatestMessageId(chatId);
+    this.db.prepare('UPDATE room_state SET first_request_id = NULL, latest_request_id = NULL, context_floor = ? WHERE chat_id = ?').run(latest, chatId);
+    this.db.prepare('DELETE FROM context_deliveries WHERE chat_id = ?').run(chatId);
+    this.db.prepare('UPDATE bot_cursors SET last_seen_msg_id = ? WHERE chat_id = ?').run(latest, chatId);
     for (const botId of botIds) {
       this.setBotCursor(chatId, botId, latest);
     }

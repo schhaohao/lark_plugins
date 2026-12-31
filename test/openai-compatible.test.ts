@@ -176,3 +176,28 @@ test('OpenAICompatibleAdapter retries without tools when provider returns HTTP 4
   assert.equal(calls, 2);
   assert.ok(events.some((e) => e.type === 'final' && e.text === '纯对话兜底成功'));
 });
+
+test('incomplete SSE must not enter recoverable private history or generate board annotations', async () => {
+  const requests: string[] = [];
+  const adapter = new OpenAICompatibleAdapter(makeOpenAIBotConfig(), async (_, init) => {
+    requests.push(String(init?.body));
+    const chunk = (text: string) => 'data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n';
+    return requests.length === 2
+      ? makeSseResponse([chunk('[发现] interrupted')])
+      : makeSseResponse([chunk('ok'), 'data: [DONE]']);
+  });
+  const run = async (prompt: string) => {
+    for await (const ev of adapter.runTurn({
+      sessionId: 's', prompt, cwd: process.cwd(), mode: 'discuss', signal: new AbortController().signal,
+    })) {
+      if (ev.type === 'final') assert.equal(ev.text, 'ok');
+    }
+  };
+  assert.equal(adapter.hasSession('s'), false);
+  await run('first input');
+  assert.equal(adapter.hasSession('s'), true);
+  await assert.rejects(run('bad input'), /completion marker/);
+  await run('retry');
+  assert.match(requests[2], /first input/);
+  assert.doesNotMatch(requests[2], /bad input|interrupted/);
+});

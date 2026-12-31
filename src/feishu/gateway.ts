@@ -41,6 +41,7 @@ interface FeishuMessageEvent {
   };
   message?: {
     message_id?: string;
+    parent_id?: string;
     chat_id?: string;
     chat_type?: string;
     message_type?: string;
@@ -255,6 +256,7 @@ export class FeishuGateway implements MessageTransport {
         await this.onBossMessage({
           chatId: message.chat_id,
           messageId: message.message_id,
+          parentMessageId: message.parent_id,
           senderOpenId,
           senderName: this.config.room.bossName,
           text,

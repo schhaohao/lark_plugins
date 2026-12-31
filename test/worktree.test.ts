@@ -201,3 +201,30 @@ test('runDoctor validates Node runtime, config schema, and local workspace', asy
   assert.equal(nodeCheck?.severity, 'ok');
   assert.equal(schemaCheck?.severity, 'ok');
 });
+
+test('board captures newly changed tracked paths in work mode without pre-existing edits or contents', async t => {
+  const dir = initTempGitRepo();
+  const store = new HubStore(':memory:');
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const name of ['logic.ts', 'config.yaml']) fs.writeFileSync(path.join(dir, name), 'original');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-m', 'fixtures'], { cwd: dir });
+  fs.appendFileSync(path.join(dir, 'README.md'), 'unrelated user edit');
+  let reviewer = '';
+  const controller = new FloorController(makeConfig(dir), store, {
+    claude: new MockAdapter('claude', () => {
+      for (const name of ['logic.ts', 'config.yaml', 'local.txt']) {
+        fs.appendFileSync(path.join(dir, name), 'do-not-expose');
+      }
+      return '请 @Codex 复核';
+    }, 0),
+    codex: new MockAdapter('codex', (_, p) => { reviewer = p.prompt; return '[PASS]'; }, 0),
+  }, new SilentTransport());
+  const chatId = 'work';
+  await controller.handleBossMessage({ chatId, text: '/mode work' });
+  await controller.handleBossMessage({ chatId, text: '@Claude 修改逻辑' });
+  await controller.waitForIdle(chatId);
+  assert.match(reviewer, /Git 观察.*logic\.ts/);
+  assert.doesNotMatch(reviewer, /README\.md|config\.yaml|local\.txt|do-not-expose/);
+  assert.equal(store.board.snapshot(chatId)?.items[0].kind, 'git');
+});

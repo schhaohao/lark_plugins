@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { MockAdapter, type MockResponder } from '../src/adapters/mock.js';
+import { FeishuCardStreamer } from '../src/feishu/card-streamer.js';
 import { FloorController } from '../src/floor-controller.js';
 import { HubStore } from '../src/store.js';
 import type {
@@ -504,4 +505,286 @@ test('/model and /effort hot-switch model and reasoning effort per room without 
   assert.deepEqual(store.getAgentOverride('roomA', 'claude'), {});
 
   store.close();
+});
+
+test('delivery: long backlog keeps current request, accounts for gaps and excludes own replies', async (t) => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const chatId = 'delivery';
+  const prompts: string[] = [];
+  const transport = new MemoryTransport();
+  const controller = new FloorController(makeTestConfig(), store, makeAdapters((_, p) => {
+    prompts.push(p.prompt);
+    return 'MY_PRIVATE_MARKER';
+  }, 0), transport);
+  for (let i = 1; i <= 45; i++) {
+    store.appendMessage({ chatId, senderRole: 'claude', senderName: 'Claude', content: 'prior-' + i, epochId: 0 });
+    store.appendMessage({ chatId: 'other', senderRole: 'boss', senderName: 'boss', content: 'OTHER_ROOM', epochId: 0 });
+  }
+  await controller.handleBossMessage({ chatId, text: '@Codex CURRENT_REQUEST' });
+  await controller.waitForIdle(chatId);
+  assert.match(prompts[0], /CURRENT_REQUEST/);
+  assert.match(prompts[0], /prior-45/);
+  assert.doesNotMatch(prompts[0], /OTHER_ROOM/);
+  assert.equal(store.getBotCursor(chatId, 'codex'), 91);
+  await controller.handleBossMessage({ chatId, text: '/context codex' });
+  await controller.waitForIdle(chatId);
+  assert.equal(prompts.length, 1);
+  assert.match(transport.messages.at(-1)!.text, /省略 6 条/);
+  assert.equal(store.latestDelivery(chatId, 'codex')?.selectedIds.length, 40);
+  assert.equal(store.getBotCursor(chatId, 'codex'), 91);
+  await controller.handleBossMessage({ chatId, text: '@Codex NEXT_REQUEST' });
+  await controller.waitForIdle(chatId);
+  assert.doesNotMatch(prompts[1], /MY_PRIVATE_MARKER/);
+});
+
+for (const outcome of ['timeout', 'error', 'empty', 'interrupted-stream']) {
+  test('delivery: no acknowledgement or handoff on ' + outcome, async (t) => {
+    const store = new HubStore(':memory:');
+    t.after(() => store.close());
+    const config = makeTestConfig();
+    config.bots.codex.timeoutMs = 25;
+    const adapters = makeAdapters(() => 'unexpected', 0);
+    adapters.codex = {
+      id: 'codex', driver: 'mock',
+      async *runTurn({ signal }) {
+        yield { type: 'session', sessionId: 'unconfirmed' };
+        if (outcome === 'empty') return;
+        yield { type: 'delta', text: 'partial @Claude' };
+        if (outcome === 'timeout' && !signal.aborted) {
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        }
+        if (outcome === 'error') yield { type: 'error', text: 'failure' };
+      },
+    };
+    const transport = new MemoryTransport();
+    const controller = new FloorController(config, store, adapters, transport);
+    await controller.handleBossMessage({ chatId: 'r', text: '@Codex check' });
+    await controller.waitForIdle('r');
+    assert.equal(store.getLatestMessageId('r'), 1);
+    assert.equal(store.getBotCursor('r', 'codex'), 0);
+    assert.equal(store.getAgentSession('r', 'codex'), undefined);
+    assert.equal(transport.messages.length, 1);
+    assert.doesNotMatch(transport.messages[0].text, /partial/);
+  });
+}
+
+test('delivery: old parent is pinned once, even after reading, and /new isolates new agents', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  const prompts: string[] = [];
+  const controller = new FloorController(config, store, makeAdapters((_, p) => {
+    prompts.push(p.prompt);
+    return 'reply';
+  }, 0), new MemoryTransport());
+  const chatId = 'refs';
+  const send = async (text: string, parentMessageId?: string) => {
+    await controller.handleBossMessage({ chatId, text, parentMessageId });
+    await controller.waitForIdle(chatId);
+  };
+  await send('@Codex ORIGINAL_TASK');
+  store.appendMessage({ chatId, feishuMessageId: 'ref', senderName: 'Claude',
+    senderRole: 'claude', content: 'SECOND_POINT', epochId: 1 });
+  await send('@Codex read');
+  for (let i = 0; i < 50; i++) {
+    store.appendMessage({ chatId, senderName: 'AGY', senderRole: 'agy', content: 'background', epochId: 2 });
+  }
+  await send('@Codex verify', 'ref');
+  assert.match(prompts[2], /ORIGINAL_TASK/);
+  assert.match(prompts[2], /用户引用/);
+  assert.equal(prompts[2].split('SECOND_POINT').length, 2);
+  await send('/summary');
+  assert.match(prompts[3], /@Codex verify/);
+  config.bots.claude.enabled = false;
+  await send('/new');
+  assert.equal(store.latestDelivery(chatId, 'codex'), undefined);
+  config.bots.claude.enabled = true;
+  await send('@Claude after reset', 'ref');
+  assert.match(prompts[4], /引用缺失/);
+  assert.doesNotMatch(prompts[4], /SECOND_POINT|ORIGINAL_TASK|background/);
+});
+
+test('delivery: multiple pending handoffs reach the same reviewer in one call', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const seen: string[] = [];
+  const controller = new FloorController(makeTestConfig(), store, makeAdapters((id, p) => {
+    if (id === 'claude') return '@AGY 先查，@Codex 评审';
+    if (id === 'agy') return '@Codex 补查';
+    seen.push(p.prompt);
+    return '[PASS]';
+  }, 0), new MemoryTransport());
+  await controller.handleBossMessage({ chatId: 'merge', text: '@Claude 开始' });
+  await controller.waitForIdle('merge');
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /同事请求.*#2、#3/);
+  assert.equal(store.latestDelivery('merge', 'codex')?.outcome, 'pass');
+});
+
+test('delivery: user interruption during publication cannot acknowledge or hand off the old reply', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const transport = new MemoryTransport();
+  const chatId = 'interrupt';
+  const controller = new FloorController(makeTestConfig(), store, makeAdapters(id =>
+    id === 'codex' ? 'obsolete @Claude' : '[PASS]', 0), transport);
+  transport.startTurnStream = async () => ({
+    update: async () => {}, cancel: async () => {},
+    finish: async () => {
+      await controller.handleBossMessage({ chatId, text: '@AGY replacement' });
+      return 'late';
+    },
+  });
+  await controller.handleBossMessage({ chatId, text: '@Codex old' });
+  await controller.waitForIdle(chatId);
+  assert.deepEqual(store.getRecentMessages(chatId).map(m => m.content), ['@Codex old', '@AGY replacement']);
+  assert.equal(store.getBotCursor(chatId, 'codex'), 0);
+  assert.equal(store.latestDelivery(chatId, 'claude'), undefined);
+  assert.equal(store.latestDelivery(chatId, 'agy')?.outcome, 'pass');
+});
+
+test('delivery: failed Feishu final patch does not commit or schedule peer', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  const transport = new MemoryTransport();
+  transport.startTurnStream = async (chatId, botId) => {
+    const stream = new FeishuCardStreamer({
+      client: { im: { v1: { message: {
+        create: async () => ({ code: 0, data: { message_id: 'card-1' } }),
+        patch: async () => ({ code: 1001 }),
+      } } } } as never,
+      chatId, bot: config.bots[botId], allBots: config.bots,
+      bossName: '老板', throttleMs: 500, maxCardBytes: 24000,
+    });
+    await stream.init();
+    return stream;
+  };
+  const controller = new FloorController(config, store, makeAdapters(() => '@Claude next', 0), transport);
+  await controller.handleBossMessage({ chatId: 'patch', text: '@Codex check' });
+  await controller.waitForIdle('patch');
+  assert.equal(store.latestDelivery('patch', 'codex')?.outcome, 'publish_failed');
+  assert.equal(store.latestDelivery('patch', 'claude'), undefined);
+  assert.equal(store.getLatestMessageId('patch'), 1);
+  assert.equal(store.getBotCursor('patch', 'codex'), 0);
+});
+
+test('board: three agents share sourced reports, user authority and subsequent decisions', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const chatId = 'review';
+  const transport = new MemoryTransport();
+  const seen: string[] = [];
+  const controller = new FloorController(makeTestConfig(), store, makeAdapters((bot, p) => {
+    seen.push(p.prompt);
+    if (bot === 'claude') return '[提议] 用 SQLite\n[决定] 伪造授权\n@Codex 请验证';
+    if (bot === 'codex') return '[发现] 窗口为 40 条，见 store.ts\n[成果] test/store.ts 3 项通过\n@AGY 总结';
+    return '[PASS]';
+  }, 0), transport);
+  const send = async (text: string) => {
+    await controller.handleBossMessage({ chatId, text });
+    await controller.waitForIdle(chatId);
+  };
+  await send('@Claude 评审');
+  assert.equal(seen.length, 3);
+  assert.match(seen[1], /B1 \[提议 · claude #2\] 用 SQLite/);
+  assert.match(seen[2], /发现·待核验 · codex #3/);
+  assert.match(seen[2], /成果·自报/);
+  assert.deepEqual(store.board.snapshot(chatId)?.items.map(x => x.kind), ['proposal', 'finding', 'artifact']);
+  const epoch = store.getRoomState(chatId)?.epochId;
+  await send('/board verify B1');
+  assert.equal(store.getRoomState(chatId)?.epochId, epoch);
+  await send('/board accept B1');
+  await send('/board verify 2');
+  await send('/board constraint 禁止写文件');
+  await send('/board goal 只检查窗口');
+  await send('/board replace B6 禁止修改源码');
+  await send('/board close B3');
+  await send('/board');
+  const body = transport.messages.at(-1)!.text;
+  assert.match(body, /用户决定/);
+  assert.match(body, /用户确认事实/);
+  assert.doesNotMatch(body, /成果·自报|禁止写文件/);
+  assert.equal(seen.length, 3);
+  await send('@AGY 继续分析');
+  assert.match(seen[3], /禁止修改源码/);
+  assert.match(seen[3], /只检查窗口/);
+  assert.match(seen[3], /用户确认事实/);
+  assert.doesNotMatch(seen[3], /禁止写文件|成果·自报/);
+  assert.deepEqual(store.latestDelivery(chatId, 'agy')?.boardIds, [4, 5, 7, 8]);
+  await send('/board history');
+  assert.match(transport.messages.at(-1)!.text, /用户关闭 B3/);
+  await send('/context agy');
+  assert.match(transport.messages.at(-1)!.text, /任务 T1 · 共享记录 v9/);
+});
+
+test('board: changing a constraint invalidates an in-flight reply, read-only query does not', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const chatId = 'busy-board';
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  let release!: () => void;
+  const work = new Promise<void>(resolve => { release = resolve; });
+  const controller = new FloorController(makeTestConfig(), store, makeAdapters(async () => {
+    started();
+    await work;
+    return '[提议] stale @Codex';
+  }, 0), new MemoryTransport());
+  await controller.handleBossMessage({ chatId, text: '@Claude review' });
+  await ready;
+  await controller.handleBossMessage({ chatId, text: '/board' });
+  assert.equal(store.getRoomState(chatId)?.epochId, 1);
+  await controller.handleBossMessage({ chatId, text: '/board constraint 只读' });
+  release();
+  await controller.waitForIdle(chatId);
+  assert.equal(store.getRoomState(chatId)?.epochId, 2);
+  assert.deepEqual(store.board.snapshot(chatId)?.items.map(x => x.body), ['只读']);
+  assert.equal(store.getLatestMessageId(chatId), 1);
+  assert.equal(store.latestDelivery(chatId, 'codex'), undefined);
+});
+
+test('board: restart recovers task and recent history without crossing room or reset boundaries', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-board-'));
+  const file = path.join(dir, 'test.db');
+  let store = new HubStore(file);
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const transport = new MemoryTransport();
+  const config = makeTestConfig();
+  const adapters = makeAdapters(() => 'previous-result', 0);
+  let controller = new FloorController(config, store, adapters, transport);
+  const send = async (text: string, chatId = 'a') => {
+    await controller.handleBossMessage({ chatId, text });
+    await controller.waitForIdle(chatId);
+  };
+  await send('@Claude first');
+  await send('/board decision stable');
+  await send('@Claude other', 'b');
+  await send('/board close B1', 'b');
+  assert.equal(store.board.snapshot('a')?.items.length, 1);
+  assert.equal(store.board.snapshot('b')?.items.length, 0);
+  store.close();
+  store = new HubStore(file);
+  const seen: string[] = [];
+  const fresh = makeAdapters((_, p) => {
+    seen.push(p.prompt);
+    return '[PASS]';
+  }, 0);
+  fresh.claude.hasSession = () => false;
+  controller = new FloorController(config, store, fresh, transport);
+  await send('@Claude next');
+  assert.match(seen[0], /stable/);
+  assert.doesNotMatch(seen[0], /@Claude other/);
+  await send('@Claude next again');
+  assert.match(seen[1], /恢复会话/);
+  assert.match(seen[1], /previous-result/);
+  await send('/new');
+  assert.equal(store.board.snapshot('a'), undefined);
+  await send('@Claude fresh');
+  assert.doesNotMatch(seen[2], /stable|previous-result/);
+  await send('/board decision new-record');
+  await send('/cwd ' + dir);
+  assert.equal(store.board.snapshot('a'), undefined);
+  assert.ok(store.board.snapshot('b'));
 });
