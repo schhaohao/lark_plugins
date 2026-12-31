@@ -11,6 +11,8 @@ export interface TurnRequest {
   peerIds: number[];
   handoffs?: Handoff[];
   instruction?: string;
+  /** First wave of a direct multi-mention, never inherited by peer handoffs. */
+  parallel?: boolean;
 }
 
 export interface TurnContext {

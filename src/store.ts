@@ -31,6 +31,7 @@ export interface DeliveryRecord {
   budget?: number;
   droppedIds?: number[];
   queries?: string[];
+  failure?: { code: string; summary: string };
   outcome: 'context_overflow' | 'completed' | 'pass' | 'error' | 'timeout' | 'empty' | 'publish_failed';
 }
 

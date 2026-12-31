@@ -195,8 +195,18 @@ export class Blackboard {
   }
 
   // Called only after confirmed publication, in the same transaction as the message.
-  recordReply(snapshot: BoardSnapshot, msg: RoomMessage, gitEvidence?: string): void {
-    if (this.current(msg.chatId)?.id !== snapshot.taskId || this.revision(snapshot.taskId) !== snapshot.revision) {
+  recordReply(snapshot: BoardSnapshot, msg: RoomMessage, gitEvidence?: string, parallel = false): void {
+    const changed = this.revision(snapshot.taskId) !== snapshot.revision;
+    // Parallel siblings can append reports to the same task before this
+    // reply finishes. Accept only append-only peer reports from this epoch;
+    // user edits, task resets and unrelated revisions still invalidate it.
+    const peerReportsOnly = changed && parallel && !this.db.prepare(`SELECT 1 FROM board_events b
+      LEFT JOIN room_messages m ON m.id=b.source
+      WHERE b.task_id=? AND b.id>? AND (
+        b.source IS NULL OR b.replaces IS NOT NULL OR m.id IS NULL OR
+        m.chat_id<>? OR m.epoch_id<>? OR m.sender_role IN ('boss',?)
+      ) LIMIT 1`).get(snapshot.taskId, snapshot.revision, msg.chatId, msg.epochId, msg.senderRole);
+    if (this.current(msg.chatId)?.id !== snapshot.taskId || (changed && !peerReportsOnly)) {
       throw new Error('Task changed during agent turn');
     }
     const reports = parseReports(msg.content);

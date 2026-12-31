@@ -85,3 +85,18 @@ test('CLI failure without stderr cannot promote a partial delta to a final answe
   assert.ok(events.some(ev => ev.type === 'error' && ev.text?.includes('7')));
   assert.ok(!events.some(ev => ev.type === 'final'));
 });
+
+
+test('CLI failure includes exit status even if stderr contains warnings', async () => {
+  const adapter = new CustomCliAdapter(makeCustomBot({
+    extraArgs: ['-e', "console.error('startup warning'); process.exitCode=17"],
+  }));
+  const events: AgentTurnEvent[] = [];
+  for await (const ev of adapter.runTurn({
+    prompt: '', cwd: process.cwd(), mode: 'discuss', signal: new AbortController().signal,
+  })) events.push(ev);
+  const error = events.find(ev => ev.type === 'error');
+  assert.match(error?.text ?? '', /CLI exited: 17/);
+  assert.match(error?.text ?? '', /startup warning/);
+  assert.ok(!events.some(ev => ev.type === 'final'));
+});

@@ -980,3 +980,182 @@ test('replay: ten window sizes, ten targeted handoffs and ten interrupted rounds
     assert.equal(store.handoffs.list(chatId).length,0);
   }
 });
+
+test('quota failure is actionable in chat and context, preserves handoff for explicit retry', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  const adapters = makeAdapters(() => '[PASS]', 0);
+  let calls = 0;
+  adapters.codex = {
+    id: 'codex', driver: 'codex-cli',
+    async *runTurn() {
+      calls++;
+      yield { type: 'session', sessionId: 'codex-session' };
+      if (calls === 1) {
+        yield { type: 'error', text: 'You’ve hit your usage limit. Try again at 5:18 PM. PRIVATE_BACKEND_DETAIL' };
+        yield { type: 'error', text: 'Codex app-server turn failed.' };
+        yield { type: 'final', text: 'partial output' };
+      } else {
+        yield { type: 'final', text: '已完成检查' };
+      }
+    },
+  };
+  const transport = new MemoryTransport();
+  const controller = new FloorController(config, store, adapters, transport);
+  const chatId = 'quota-room';
+  await controller.handleBossMessage({ chatId, text: '@Codex 检查后端测试' });
+  await controller.waitForIdle(chatId);
+  const [job] = store.handoffs.list(chatId);
+  assert.equal(job.status, 'blocked');
+  assert.equal(job.reason, 'error');
+  assert.equal(store.getBotCursor(chatId, 'codex'), 0);
+  assert.equal(store.getAgentSession(chatId, 'codex'), undefined);
+  assert.equal(store.getLatestMessageId(chatId), 1);
+  assert.equal(calls, 1);
+  assert.match(transport.messages.at(-1)!.text, /额度已用尽.*5:18 PM/);
+  assert.match(transport.messages.at(-1)!.text, new RegExp('/resume H' + job.id));
+  assert.doesNotMatch(transport.messages.at(-1)!.text, /PRIVATE_BACKEND_DETAIL|partial output/);
+  const failed = store.latestDelivery(chatId, 'codex');
+  assert.equal(failed?.failure?.code, 'usage_limit');
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_BACKEND_DETAIL/);
+  await controller.handleBossMessage({ chatId, text: '/context codex' });
+  assert.match(transport.messages.at(-1)!.text, /额度已用尽/);
+  assert.equal(calls, 1);
+  await controller.handleBossMessage({ chatId, text: '/resume H' + job.id });
+  await controller.waitForIdle(chatId);
+  assert.equal(calls, 2);
+  assert.equal(store.handoffs.list(chatId, job.id)[0].status, 'answered');
+  assert.equal(store.latestDelivery(chatId, 'codex')?.outcome, 'completed');
+  assert.equal(store.latestDelivery(chatId, 'codex')?.failure, undefined);
+});
+
+test('direct multi-mention starts peers concurrently on one snapshot, then drains handoffs', { timeout: 3000 }, async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  config.workspace.defaultMode = 'work';
+  const chatId = 'parallel-wave';
+  const started: string[] = [];
+  const prompts = new Map<string, string[]>();
+  let bothStarted!: () => void;
+  const ready = new Promise<void>(resolve => { bothStarted = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  const adapters = makeAdapters(async (id, params, turn) => {
+    const inputs = prompts.get(id) ?? [];
+    inputs.push(params.prompt);
+    prompts.set(id, inputs);
+    if (turn === 1) {
+      started.push(id);
+      if (started.length === 2) bothStarted();
+      await gate;
+      if (id === 'claude') return '[发现] CLAUDE_REPORT\n@AGY 帮忙复核';
+      if (id === 'agy') return '[发现] AGY_REPORT';
+    }
+    return '已复核两份报告';
+  }, 0);
+  const transport = new MemoryTransport();
+  const controller = new FloorController(config, store, adapters, transport);
+  await controller.handleBossMessage({ chatId, text: '@Claude @AGY 汇报进度' });
+  await ready;
+  assert.deepEqual(new Set(started), new Set(['claude', 'agy']));
+  assert.equal(store.handoffs.list(chatId).filter(x => x.status === 'running').length, 2);
+  await controller.handleBossMessage({ chatId, text: '/status' });
+  assert.match(transport.messages.at(-1)!.text, /正在发言：claude、agy/);
+  release();
+  await controller.waitForIdle(chatId);
+  assert.equal(prompts.get('claude')!.length, 1);
+  assert.equal(prompts.get('agy')!.length, 2);
+  assert.doesNotMatch(prompts.get('agy')![0], /CLAUDE_REPORT/);
+  assert.match(prompts.get('agy')![0], /并发执行提醒/);
+  assert.match(prompts.get('agy')![1], /CLAUDE_REPORT/);
+  assert.match(prompts.get('agy')![1], /AGY_REPORT/);
+  const messages = store.getRecentMessages(chatId, 10);
+  assert.equal(messages.filter(m => m.senderRole !== 'boss').length, 3);
+  assert.ok(store.board.snapshot(chatId)?.items.some(x => x.body === 'CLAUDE_REPORT'));
+  assert.ok(store.board.snapshot(chatId)?.items.some(x => x.body === 'AGY_REPORT'));
+  assert.equal(store.latestDelivery(chatId, 'claude')?.through, 1);
+  assert.equal(store.handoffs.list(chatId).length, 0);
+});
+
+test('new user message cancels every parallel sibling without committing late replies', { timeout: 3000 }, async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig();
+  const started = new Set<string>(), aborted = new Set<string>();
+  let bothStarted!: () => void;
+  const ready = new Promise<void>(resolve => { bothStarted = resolve; });
+  const adapters = makeAdapters(() => 'NEW_RESPONSE', 0);
+  for (const id of ['claude', 'codex']) {
+    adapters[id] = { id, driver: 'mock', async *runTurn({ signal }) {
+      started.add(id);
+      yield { type: 'delta', text: 'OLD_PARTIAL' };
+      await new Promise<void>(resolve => {
+        const cancel = () => { aborted.add(id); resolve(); };
+        if (signal.aborted) cancel();
+        else signal.addEventListener('abort', cancel, { once: true });
+        if (started.size === 2) bothStarted();
+      });
+      yield { type: 'final', text: 'OLD_FINAL @AGY' };
+    }};
+  }
+  const controller = new FloorController(config, store, adapters, new MemoryTransport());
+  const chatId = 'parallel-cancel';
+  await controller.handleBossMessage({ chatId, text: '@Claude @Codex old' });
+  await ready;
+  await controller.handleBossMessage({ chatId, text: '@AGY new' });
+  await controller.waitForIdle(chatId);
+  assert.deepEqual(aborted, started);
+  assert.equal(aborted.size, 2);
+  const replies = store.getRecentMessages(chatId, 10).filter(m => m.senderRole !== 'boss');
+  assert.deepEqual(replies.map(m => m.content), ['NEW_RESPONSE']);
+  assert.equal(store.getBotCursor(chatId, 'claude'), 0);
+  assert.equal(store.getBotCursor(chatId, 'codex'), 0);
+});
+
+test('parallel wave preserves per-agent timeout and total reply cap', { timeout: 3000 }, async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const config = makeTestConfig(2);
+  config.bots.claude.timeoutMs = 20;
+  const adapters = makeAdapters(id => id === 'codex' ? '@AGY 复核' : '完成', 0);
+  adapters.claude = { id: 'claude', driver: 'mock', async *runTurn({ signal }) {
+    await new Promise<void>(resolve => {
+      if (signal.aborted) resolve();
+      else signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+  }};
+  const controller = new FloorController(config, store, adapters, new MemoryTransport());
+  const chatId = 'parallel-timeout';
+  await controller.handleBossMessage({ chatId, text: '@Claude @Codex @AGY 检查' });
+  await controller.waitForIdle(chatId);
+  assert.equal(store.latestDelivery(chatId, 'claude')?.outcome, 'timeout');
+  assert.equal(store.latestDelivery(chatId, 'codex')?.outcome, 'completed');
+  assert.equal(store.latestDelivery(chatId, 'agy')?.outcome, 'completed');
+  assert.equal(store.getRecentMessages(chatId, 10).filter(m => m.senderRole !== 'boss').length, 2);
+});
+
+test('parallel direct mentions reserve reply slots and retain undispatched requests at the cap', async t => {
+  const store = new HubStore(':memory:');
+  t.after(() => store.close());
+  const calls: string[] = [];
+  const adapters = makeAdapters(id => {
+    calls.push(id);
+    return '完成';
+  }, 0);
+  const controller = new FloorController(makeTestConfig(2), store, adapters, new MemoryTransport());
+  const chatId = 'parallel-cap';
+  await controller.handleBossMessage({ chatId, text: '@Claude @Codex @AGY 检查' });
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.length, 2);
+  assert.equal(store.getRecentMessages(chatId, 10).filter(m => m.senderRole !== 'boss').length, 2);
+  const [pending] = store.handoffs.list(chatId);
+  assert.equal(pending.target, 'agy');
+  assert.equal(pending.status, 'pending');
+  await controller.handleBossMessage({ chatId, text: '/continue' });
+  await controller.waitForIdle(chatId);
+  assert.equal(calls.at(-1), 'agy');
+  assert.equal(store.handoffs.list(chatId).length, 0);
+});

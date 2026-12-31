@@ -107,7 +107,7 @@ export async function* spawnJsonlProcess(opts: SpawnJsonlOptions): AsyncIterable
     done = true;
     if (code !== 0 && !opts.signal.aborted) {
       // Adapters synthesize a final answer on exit. Never signal success on a failed exit.
-      push({ type: 'stderr', line: stderrLines.slice(-6).join('\n') || `CLI exited: ${signal ?? code}` });
+      push({ type: 'stderr', line: [`CLI exited: ${signal ?? code}`, ...stderrLines.slice(-6)].join('\n') });
       return;
     }
     push({ type: 'exit', code });

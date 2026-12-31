@@ -1,3 +1,4 @@
+import { describeAgentFailure, type AgentFailure } from './adapters/failure.js';
 import { historyTurn, lookupHint } from './context/history-turn.js';
 import { fitContext } from './context/token-budget.js';
 import { historyTools } from './context/query-service.js';
@@ -38,8 +39,7 @@ interface ChatRuntime {
   queue: TurnRequest[];
   autoTurnCount: number;
   running: boolean;
-  activeAbort: AbortController | null;
-  activeBot: BotId | null;
+  activeTurns: Map<BotId, AbortController>;
   lastBossMessageId?: string;
   drainPromise: Promise<void> | null;
 }
@@ -114,8 +114,7 @@ export class FloorController {
         queue: [],
         autoTurnCount: 0,
         running: false,
-        activeAbort: null,
-        activeBot: null,
+        activeTurns: new Map(),
         drainPromise: null,
       };
       this.runtimes.set(chatId, rt);
@@ -141,10 +140,14 @@ export class FloorController {
     }
   }
 
+  private abortActiveTurns(rt: ChatRuntime): void {
+    for (const controller of rt.activeTurns.values()) controller.abort();
+  }
+
   stopAll(): void {
     for (const rt of this.runtimes.values()) {
       rt.queue = [];
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
     }
   }
 
@@ -195,13 +198,14 @@ export class FloorController {
     const nextEpoch = user.epochId;
     rt.lastBossMessageId = input.messageId;
     rt.autoTurnCount = 0;
-    rt.activeAbort?.abort();
+    this.abortActiveTurns(rt);
 
     // Explicit mentions include bench agents.
     const targets =
       combinedMentions.length > 0 ? combinedMentions : this.getDefaultSpeakersForRoom(chatId);
     rt.queue = targets.map(botId => ({
       botId, userMessageId: user.id, parentId, missingParent: Boolean(input.parentMessageId && !parentId), peerIds: [],
+      parallel: combinedMentions.length > 1,
     }));
 
     log.info('Queued agents for Boss message', {
@@ -243,7 +247,7 @@ export class FloorController {
             return result;
           });
           rt.queue = [];
-          rt.activeAbort?.abort();
+          this.abortActiveTurns(rt);
           body += '\n下一轮生效。发送“继续”可恢复讨论。';
         } catch (err) {
           if (!(err instanceof BoardInputError)) throw err;
@@ -259,7 +263,7 @@ export class FloorController {
       const nextEpoch = this.store.bumpEpoch(chatId);
       this.store.updateRoomState(chatId, { paused: true });
       rt.queue = [];
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
       await this.transport.sendNotice(
         chatId,
         primaryBot,
@@ -299,7 +303,7 @@ export class FloorController {
         if (item.status === 'running') this.store.bumpEpoch(chatId);
       });
       if (item.status === 'running') {
-        rt.activeAbort?.abort();
+        this.abortActiveTurns(rt);
         rt.queue = [];
       } else {
         rt.queue = rt.queue.filter(q => q.botId !== item.target ||
@@ -330,7 +334,7 @@ export class FloorController {
       });
       rt.autoTurnCount = 0;
       rt.lastBossMessageId = replyToMessageId;
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
       const targets = eligible.length ? dedupeBotIds(eligible.map(x => x.target)) : this.getDefaultSpeakersForRoom(chatId);
       rt.queue = targets.map(botId => ({ botId, userMessageId: user.id, peerIds: [] }));
       this.scheduleDrain(chatId, user.epochId);
@@ -342,7 +346,7 @@ export class FloorController {
       const nextEpoch = this.store.bumpEpoch(chatId);
       this.store.updateRoomState(chatId, { paused: false });
       rt.autoTurnCount = 0;
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
       rt.lastBossMessageId = replyToMessageId;
       const user = this.store.appendMessage({
         chatId,
@@ -367,7 +371,7 @@ export class FloorController {
       const mode = modeMatch[1].toLowerCase() as RoomMode;
       if (mode !== state.mode) {
         this.store.bumpEpoch(chatId);
-        rt.activeAbort?.abort();
+        this.abortActiveTurns(rt);
         rt.queue = [];
         this.store.clearRoomSessions(chatId);
       }
@@ -408,7 +412,7 @@ export class FloorController {
       });
       rt.queue = [];
       rt.autoTurnCount = 0;
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
 
       const aliasHint = Object.prototype.hasOwnProperty.call(this.config.projects, rawArg)
         ? `（项目别名 \`${rawArg}\`）`
@@ -675,7 +679,7 @@ export class FloorController {
       });
       rt.queue = [];
       rt.autoTurnCount = 0;
-      rt.activeAbort?.abort();
+      this.abortActiveTurns(rt);
       await this.transport.sendNotice(
         chatId,
         primaryBot,
@@ -701,7 +705,7 @@ export class FloorController {
         }
         this.store.bumpEpoch(chatId);
         rt.queue = [];
-        rt.activeAbort?.abort();
+        this.abortActiveTurns(rt);
         this.store.updateRoomState(chatId, { worktreeEnabled: true });
         this.store.clearRoomSessions(chatId);
         await this.transport.sendNotice(
@@ -716,7 +720,7 @@ export class FloorController {
       if (sub === 'off') {
         this.store.bumpEpoch(chatId);
         rt.queue = [];
-        rt.activeAbort?.abort();
+        this.abortActiveTurns(rt);
         this.store.updateRoomState(chatId, { worktreeEnabled: false });
         this.store.clearRoomSessions(chatId);
         await this.transport.sendNotice(
@@ -803,6 +807,7 @@ export class FloorController {
       const d = id && this.store.latestDelivery(chatId, id);
       const body = id && d ? [
         `**${this.config.bots[id].displayName}** · ${d.outcome}`,
+        ...(d.failure ? [d.failure.summary] : []),
         ...(d.taskId ? [`任务 T${d.taskId} · 共享记录 v${d.boardRevision} · 条目 ${d.boardIds?.join(', ') || '无'}`] : []),
         `扫描范围 (#${d.after}, #${d.through}]，省略 ${d.omitted} 条背景消息`,
         ...(d.tokens ? [`新增文本估算 ${d.tokens}/${d.budget} tokens，预算省略编号 ${d.droppedIds?.join(', ') || '无'}`] : []),
@@ -837,7 +842,7 @@ export class FloorController {
         `- **Worktree 隔离**：${state.worktreeEnabled ? '开启（并发改代码自动分分支）' : '关闭'}`,
         `- **默认主力发言顺位**：${defaultSpeakers.map((id) => this.config.bots[id]?.displayName || id).join(' → ')}`,
         `- **自主轮数上限**：${state.maxAutoTurns} 轮（本轮已进行 ${rt.autoTurnCount} 轮）`,
-        `- **状态**：${state.paused ? '已暂停' : rt.activeBot ? `正在发言：${rt.activeBot}` : '空闲'}`,
+        `- **状态**：${state.paused ? '已暂停' : rt.activeTurns.size ? `正在发言：${[...rt.activeTurns.keys()].join('、')}` : '空闲'}`,
         ...sessionLines,
       ].join('\n');
       await this.transport.sendNotice(chatId, primaryBot, summary, {
@@ -854,7 +859,7 @@ export class FloorController {
         '- /pending [H编号] 查看待办，/resume H1 恢复，/cancel H1 取消',
         '- /board：查看任务共享记录，/board help 查看更新方法',
         '- /context [Agent]：查看投递编号与预算，加 --preview 可只读预览',
-        `- 直接发消息（无需 @）：本群主力下属依次有序讨论`,
+        `- 直接发消息（无需 @）：本群主力下属依次有序讨论；同时 @ 多位成员则并发回复（受轮数上限约束）`,
         `- \`@下属名\`：仅点名指定下属回复（可随时唤醒替补席下属）`,
         `- 直接发图片或文件：自动下载并透传给所有下属看图排障`,
         `- \`停\` 或 \`/stop\`：立刻中止当前思考并清空讨论队列`,
@@ -925,40 +930,76 @@ export class FloorController {
           return;
         }
 
-        const request = rt.queue.shift()!;
-        if (!this.config.bots[request.botId]?.enabled || !this.adapters[request.botId]) continue;
-        const outstanding = this.store.handoffs.list(chatId).filter(x =>
-          x.status === 'pending' && x.target === request.botId && x.mode === state.mode);
-        request.handoffs = outstanding.slice(0, 3);
-        request.peerIds = [...new Set(request.handoffs.filter(x => x.sender !== 'boss').map(x => x.source))];
-        if (outstanding.length > 3) rt.queue.unshift({ ...request, handoffs: [], peerIds: [] });
-        const id = this.store.getAgentSession(chatId, request.botId);
-        const session = id && this.adapters[request.botId].hasSession?.(id) !== false ? id : undefined;
-        let context = buildTurnContext(this.store, chatId, request, !session);
-        // Split independent requests when a combined turn cannot fit. The
-        // remaining items stay pending until their own successful claim.
-        while (request.handoffs.length > 1 &&
-          !this.planTurn(chatId, structuredClone(context), session).fit(state.cwd)) {
-          if (!rt.queue.some(x => x.botId === request.botId)) rt.queue.unshift({ ...request, handoffs: [], peerIds: [] });
-          request.handoffs.pop();
-          request.peerIds = [...new Set(request.handoffs.filter(x => x.sender !== 'boss').map(x => x.source))];
-          context = buildTurnContext(this.store, chatId, request, !session);
+        // Only direct multi-mentions form a parallel wave. Claim and build all
+        // contexts synchronously before starting any adapter, so peers receive
+        // the same published-message snapshot. Respect the existing turn cap.
+        const first = rt.queue.shift()!;
+        const wave = [first];
+        if (first.parallel) {
+          const available = Math.max(1, Math.min(state.maxAutoTurns - rt.autoTurnCount,
+            Math.max(12, state.maxAutoTurns * 3) - attempts + 1));
+          while (wave.length < available && rt.queue[0]?.parallel &&
+            rt.queue[0].userMessageId === first.userMessageId) {
+            wave.push(rt.queue.shift()!);
+          }
+          attempts += wave.length - 1;
         }
-        const turnId = randomUUID();
-        context.delivery.turnId = turnId;
-        context.delivery.handoffIds = request.handoffs.map(x => x.id);
-        this.store.transaction(() => this.store.handoffs.start(turnId, chatId, request.botId, epochId, state.mode,
-          context.delivery.through, context.board?.revision, request.handoffs!));
-        try {
-          await this.executeBotTurn(chatId, epochId, context, session);
-        } finally {
-          this.store.transaction(() => this.store.handoffs.finish(turnId, 'interrupted'));
+        const enabled = wave.filter(request => this.config.bots[request.botId]?.enabled && this.adapters[request.botId]);
+        const parallel = enabled.length > 1;
+        const prepared: { context: TurnContext; session?: string; turnId: string; abort: AbortController }[] = [];
+        for (const request of enabled) {
+          request.parallel = parallel;
+          const outstanding = this.store.handoffs.list(chatId).filter(x =>
+            x.status === 'pending' && x.target === request.botId && x.mode === state.mode);
+          request.handoffs = outstanding.slice(0, 3);
+          request.peerIds = [...new Set(request.handoffs.filter(x => x.sender !== 'boss').map(x => x.source))];
+          const requeue = () => {
+            if (!rt.queue.some(x => x.botId === request.botId)) {
+              rt.queue.unshift({ ...request, parallel: false, handoffs: [], peerIds: [] });
+            }
+          };
+          if (outstanding.length > 3) requeue();
+          const id = this.store.getAgentSession(chatId, request.botId);
+          const session = id && this.adapters[request.botId].hasSession?.(id) !== false ? id : undefined;
+          let context = buildTurnContext(this.store, chatId, request, !session);
+          while (request.handoffs.length > 1 &&
+            !this.planTurn(chatId, structuredClone(context), session).fit(state.cwd)) {
+            requeue();
+            request.handoffs.pop();
+            request.peerIds = [...new Set(request.handoffs.filter(x => x.sender !== 'boss').map(x => x.source))];
+            context = buildTurnContext(this.store, chatId, request, !session);
+          }
+          const turnId = randomUUID();
+          context.delivery.turnId = turnId;
+          context.delivery.handoffIds = request.handoffs.map(x => x.id);
+          prepared.push({ context, session, turnId, abort: new AbortController() });
+        }
+        // Claim all jobs atomically. If preparation fails, no sibling job can
+        // be left running without its adapter.
+        this.store.transaction(() => {
+          for (const { context, turnId } of prepared) {
+            this.store.handoffs.start(turnId, chatId, context.request.botId, epochId, state.mode,
+              context.delivery.through, context.board?.revision, context.request.handoffs!);
+          }
+        });
+        for (const { context, abort } of prepared) rt.activeTurns.set(context.request.botId, abort);
+        // Wait for every sibling before processing newly queued peer handoffs,
+        // even when one adapter or transport throws unexpectedly.
+        const results = await Promise.allSettled(prepared.map(async ({ context, session, turnId, abort }) => {
+          try {
+            await this.executeBotTurn(chatId, epochId, context, abort, session);
+          } finally {
+            rt.activeTurns.delete(context.request.botId);
+            this.store.transaction(() => this.store.handoffs.finish(turnId, 'interrupted'));
+          }
+        }));
+        for (const result of results) {
+          if (result.status === 'rejected') log.error('Agent turn failed unexpectedly', { chatId, error: String(result.reason) });
         }
       }
     } finally {
       rt.running = false;
-      rt.activeBot = null;
-      rt.activeAbort = null;
+      rt.activeTurns.clear();
     }
   }
 
@@ -979,7 +1020,9 @@ export class FloorController {
       buildIncrementalPrompt({
         bot, config: this.config, state, effectiveCwd, worktreeBranch, unseenMessages: context.messages,
         context, hasExistingSession: Boolean(sessionId), extraInstruction: instruction,
-      }) + (fallback ? '\n' + lookupHint : ''), budget, overhead);
+      }) + (context.request.parallel && state.mode === 'work' && !worktreeBranch
+        ? '\n[并发执行提醒] 同批 Agent 可能访问同一工作目录。只修改自己明确负责的文件，避免覆盖其他成员的改动；先检查当前文件及 Git 状态。'
+        : '') + (fallback ? '\n' + lookupHint : ''), budget, overhead);
     return { systemPrompt, tools, native, mcp, fallback, fit };
   }
 
@@ -987,6 +1030,7 @@ export class FloorController {
     chatId: string,
     epochId: number,
     context: TurnContext,
+    abortController: AbortController,
     existingSessionId?: string,
   ): Promise<void> {
     const { request, messages: unseenMessages, delivery } = context;
@@ -1006,6 +1050,7 @@ export class FloorController {
       await this.transport.sendNotice(chatId, botId, '必选输入超出本轮预算，未调用模型。请缩短请求或拆分引用内容。');
     };
 
+    if (abortController.signal.aborted) return;
     // Resolve effective working directory (isolated Git worktree when enabled in `work` mode)
     let effectiveCwd = state.cwd;
     let worktreeBranch: string | undefined;
@@ -1024,13 +1069,16 @@ export class FloorController {
       }
     }
 
-    const baseline = state.mode === 'work' && context.board ? await beginEvidence(effectiveCwd) : undefined;
+    // A shared-directory diff from a concurrent wave cannot isolate an Agent's
+    // contribution. Keep explicit public reports, skip automatic Git evidence.
+    const baseline = state.mode === 'work' && context.board && (!request.parallel || worktreeBranch)
+      ? await beginEvidence(effectiveCwd) : undefined;
     const isStale = () => {
       const current = this.ensureRoomState(chatId);
       return current.epochId !== epochId || current.paused || current.mode !== state.mode ||
         current.cwd !== state.cwd || current.worktreeEnabled !== state.worktreeEnabled;
     };
-    if (isStale()) return;
+    if (isStale() || abortController.signal.aborted) return;
 
     const prompt = fit(effectiveCwd, worktreeBranch);
     if (!prompt) return overflow();
@@ -1046,9 +1094,6 @@ export class FloorController {
       chat: chatId, bot: botId, task: tools.taskId, epoch: epochId, through: delivery.through,
       revision: tools.revision, turn: turnId, trace,
     }) : undefined;
-    const abortController = new AbortController();
-    rt.activeAbort = abortController;
-    rt.activeBot = botId;
 
     let timedOut = false;
     const timeoutHandle = setTimeout(() => {
@@ -1062,6 +1107,15 @@ export class FloorController {
     let finalText: string | undefined;
     let pendingSessionId: string | undefined;
     let failed = false;
+    let failure: AgentFailure | undefined;
+    const noteFailure = (message: string) => {
+      failed = true;
+      const detail = describeAgentFailure(message);
+      if (!failure || failure.code === 'unknown') failure = detail;
+      log.warn('Agent execution failed', { chatId, botId, driver: adapter.driver, ...detail });
+      // Raw upstream errors may include private data; debug logs stay local.
+      log.debug('Agent backend error detail', { chatId, botId, error: message.slice(0, 1000) });
+    };
     const replyToMessageId = rt.lastBossMessageId;
 
     const ensureStream = async (status?: string) => {
@@ -1118,13 +1172,12 @@ export class FloorController {
         } else if (event.type === 'final' && event.text !== undefined) {
           finalText = event.text;
         } else if (event.type === 'error') {
-          failed = true;
+          noteFailure(event.text ?? 'Unknown adapter error');
         }
       }
     } catch (err) {
       if (!abortController.signal.aborted) {
-        failed = true;
-        log.error('Agent adapter threw error', { chatId, botId, error: String(err) });
+        noteFailure(err instanceof Error ? err.message : String(err));
       }
     } finally {
       bridge?.close();
@@ -1143,13 +1196,17 @@ export class FloorController {
       const outcome = timedOut ? 'timeout' : failed ? 'error' : 'empty';
       this.store.transaction(() => {
         this.store.handoffs.finish(turnId, outcome);
-        this.store.recordDelivery(chatId, botId, { ...delivery, outcome });
+        this.store.recordDelivery(chatId, botId, { ...delivery, outcome, ...(outcome === 'error' && failure ? { failure } : {}) });
       });
       const reason = timedOut ? '执行超时' : failed ? '执行出错' : '未收到完整回复';
       try {
         const handle = await ensureStream(reason);
         if (cancelled()) return handle.cancel();
-        await handle.finish(`${reason}，未确认本轮请求。请检查后重试。`, '未完成');
+        const explanation = !timedOut && failure ? `\n\n${failure.summary}` : '';
+        const pending = delivery.handoffIds?.length
+          ? `\n\n待办已保留。请先核对执行结果，恢复后使用 ${delivery.handoffIds.map(id => '`/resume H' + id + '`').join('、')} 重试。`
+          : '\n\n请先核对执行结果，排除问题后再发送请求。';
+        await handle.finish(`${reason}，未确认本轮请求。${explanation}${pending}`, '未完成');
       } catch (err) {
         log.error('Could not display failed turn', { chatId, botId, error: String(err) });
       }
@@ -1195,7 +1252,7 @@ export class FloorController {
         chatId, feishuMessageId: sentFeishuMessageId, senderRole: botId,
         senderName: bot.displayName, content: resolvedText, mentions: targets, epochId,
       });
-      if (context.board) this.store.board.recordReply(context.board, saved, gitEvidence);
+      if (context.board) this.store.board.recordReply(context.board, saved, gitEvidence, request.parallel);
       this.store.handoffs.finish(turnId, 'completed', saved);
       this.store.handoffs.add(saved, state.mode, addressed, request.peerIds.at(-1) ?? request.userMessageId);
       this.store.handoffs.blockDisabled(chatId, this.getAllEnabledBotIds());
